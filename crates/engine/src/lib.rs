@@ -755,6 +755,8 @@ pub struct Session {
     soundfont_bytes: std::collections::HashMap<String, Arc<[u8]>>,
     /// Original encoded bytes for samples loaded from memory so package export preserves them.
     sample_bytes: std::collections::HashMap<String, Arc<[u8]>>,
+    /// Deferred reclamation flag: set by `replace_project`, drained once undo history and scripts settle.
+    reclaim_memory: bool,
     /// Performance mode: on or off, the launch quantisation, the clips' launch modes, the take.
     pub perform: perform::State,
 }
@@ -850,6 +852,7 @@ impl Session {
             memory_assets: std::collections::HashSet::new(),
             soundfont_bytes: std::collections::HashMap::new(),
             sample_bytes: std::collections::HashMap::new(),
+            reclaim_memory: false,
             perform: perform::State::default(),
         };
         s.load_samples();
@@ -1135,6 +1138,13 @@ impl Session {
         }
     }
 
+    /// Runs deferred memory-asset reclamation once no script is running and undo history has settled.
+    pub(crate) fn maybe_reclaim_memory_assets(&mut self) {
+        if self.scripts.bases.is_empty() && std::mem::take(&mut self.reclaim_memory) {
+            self.reclaim_unused_memory_assets();
+        }
+    }
+
     /// Registers a parsed SoundFont together with its raw bytes so package export preserves it.
     pub(crate) fn add_soundfont_bytes(&mut self, name: &str, font: SoundFont, bytes: Arc<[u8]>) {
         self.add_soundfont(name, font);
@@ -1166,6 +1176,7 @@ impl Session {
         self.revision += 1;
         self.rack_revision = self.revision;
         self.mixer_revision = self.revision;
+        self.maybe_reclaim_memory_assets();
         self.sync();
     }
 
@@ -1577,7 +1588,7 @@ impl Session {
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
         let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
         warnings.extend(self.load_impulses(&reverbs));
-        self.reclaim_unused_memory_assets();
+        self.reclaim_memory = true;
         Ok(warnings)
     }
 
@@ -1890,6 +1901,7 @@ impl Session {
             self.pattern_ids = pattern_ids;
             // So do the edits in the audio editor, and what was cut or copied there.
             (self.editing.work, self.editing.clipboard, self.view.audio_editor) = editor;
+            self.maybe_reclaim_memory_assets();
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.
@@ -1969,6 +1981,7 @@ impl Session {
                 self.dirty = true;
             }
         }
+        self.maybe_reclaim_memory_assets();
         self.sync();
         // A plugin whose state is too large to keep is named: the file has the one it was last saved with.
         let failed = failed.into_iter().chain(hosting::too_large_warnings(&self.project, &too_large, "file")).chain(std::mem::take(&mut self.unkept)).collect();

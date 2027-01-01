@@ -699,8 +699,12 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
     for (entry, data) in &entries {
         key_map.insert(entry.clone(), crate::memory_asset_key("package", entry, data));
     }
+    let mut archive_digest: Option<String> = None;
     for entry in &referenced_samples {
-        key_map.entry(entry.clone()).or_insert_with(|| crate::memory_asset_key("package", entry, bytes));
+        key_map.entry(entry.clone()).or_insert_with(|| {
+            let digest = archive_digest.get_or_insert_with(|| crate::sha256_hex16(bytes));
+            crate::format_memory_asset_key("package", digest, entry)
+        });
     }
     for sample in samplers(&mut project) {
         if let Some(key) = key_map.get(sample.as_str()) {
@@ -751,7 +755,8 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
 
     let mut warnings = s.replace_project(project, None)?;
     // Keep the specific in-memory decode/parse warning rather than a redundant missing-path error.
-    warnings.retain(|w| !failed_entries.iter().any(|entry| w.starts_with(&format!("{entry}: "))));
+    let unloaded_suffix = format!(": {}", crate::UNLOADED_MEMORY_ASSET);
+    warnings.retain(|w| w.strip_suffix(&unloaded_suffix).is_none_or(|key| !failed_entries.contains(key)));
     warnings.extend(load_warnings);
     s.finish_project_open();
     Ok(json!({"folder": Value::Null, "samples": loaded, "warnings": warnings}))
@@ -2446,8 +2451,8 @@ mod tests {
     #[test]
     fn memory_zip_reexports_soundfonts_and_invalidates_missing_entries() {
         let mut s = Session::default();
-        s.load_soundfont_bytes("mem/tiny.sf2", &crate::tests::sf2_fixture::tiny()).unwrap();
-        run(&mut s, "channel.add", json!({"kind": "sound-font", "sample": "mem/tiny.sf2"}));
+        let font_key = s.load_soundfont_bytes("mem/tiny.sf2", &crate::tests::sf2_fixture::tiny()).unwrap();
+        run(&mut s, "channel.add", json!({"kind": "sound-font", "sample": font_key}));
         let (first_zip, first_info) = s.export_zip_bytes().unwrap();
         assert_eq!(first_info["samples"], 1);
         assert!(first_info["warnings"].as_array().unwrap().is_empty(), "{first_info}");
@@ -2487,5 +2492,73 @@ mod tests {
         assert!(holder.is_memory_asset(&key_b));
         let warnings: Vec<&str> = out_b["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert!(warnings.iter().any(|w| w.starts_with(&format!("{key_b}:"))), "{warnings:?}");
+    }
+
+    #[test]
+    fn script_rollback_and_midi_new_project_retain_history_memory_assets() {
+        let wav = encode_wav(&tone(220.0), WavFormat::Pcm16);
+        let mut s = Session::default();
+        let key = s.load_sample_bytes("mem/kept.wav", wav).unwrap();
+        run(&mut s, "file.importSample", json!({"path": key}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.sample(&key).is_some());
+        assert!(s.execute("script.run", &json!({"text": "file.new\nchannel.select 9999"})).is_err());
+        assert!(s.sample(&key).is_some(), "script rollback must preserve redo-only memory assets");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.project.channels.last().unwrap().plugin.sample, key);
+        assert!(s.sample(&key).is_some());
+
+        // file.importMidi with mode=newProject calls replace_project before pushing Undo.
+        let mut src = Session::default();
+        run(&mut src, "channel.add", json!({"kind": "pluck", "name": "Lead"}));
+        run(&mut src, "note.add", json!({"start": 0, "len": 96, "key": 60}));
+        let (midi_bytes, _) = src.export_midi_bytes(&json!({"what": "pattern"})).unwrap();
+        s.add_midi_bytes("mem/new.mid", midi_bytes).unwrap();
+        run(&mut s, "file.importMidi", json!({"path": "mem/new.mid", "mode": "newProject"}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.channels.last().unwrap().plugin.sample, key);
+        assert!(s.sample(&key).is_some(), "undo after importMidi newProject must retain memory asset");
+    }
+
+    #[test]
+    fn memory_zip_preserves_long_drum_pad_path_and_dual_asset_types() {
+        // A valid 4,060-byte Drum Pads entry stays within MAX_PATH after content hashing.
+        let long_entry = format!("samples/{}.wav", "p".repeat(4048));
+        assert_eq!(long_entry.len(), 4060);
+        let mut project = Project::default();
+        let mut pads = Plugin::new(PluginKind::DrumPads);
+        pads.samples = vec![long_entry.clone()];
+        project.channels.push(Channel { plugin: pads, ..Channel::default() });
+        let json = serde_json::to_vec(&project).unwrap();
+        let wav = encode_wav(&tone(180.0), WavFormat::Pcm16);
+        let archive = zip::write(&[(PROJECT_ENTRY, json.as_slice()), (long_entry.as_str(), wav.as_slice())]).unwrap();
+
+        let mut s = Session::default();
+        let out = s.open_zip_bytes("pads.zip", &archive).unwrap();
+        assert!(out["warnings"].as_array().unwrap().is_empty(), "{out}");
+        let pad_path = s.project.channels.last().unwrap().plugin.samples[0].clone();
+        assert!(!pad_path.is_empty() && pad_path.len() <= loopcraft_project::MAX_PATH);
+        assert!(s.sample(&pad_path).is_some());
+
+        // SoundFont and Sampler sharing the same asset key must each export their own bytes.
+        let sf2 = crate::tests::sf2_fixture::tiny();
+        let mut mixed = Session::default();
+        mixed.add_soundfont_bytes("shared.asset", loopcraft_audiofile::parse_sf2(&sf2).unwrap(), Arc::from(sf2.as_slice()));
+        mixed.add_sample("shared.asset", tone(330.0));
+        mixed.mark_memory_asset("shared.asset");
+        run(&mut mixed, "channel.add", json!({"kind": "sound-font", "sample": "shared.asset"}));
+        sampler(&mut mixed, "shared.asset", 0);
+        let (exported, info) = mixed.export_zip_bytes().unwrap();
+        assert_eq!(info["samples"], 2, "{info}");
+        assert!(info["warnings"].as_array().unwrap().is_empty(), "{info}");
+
+        let mut reopened = Session::default();
+        let open_out = reopened.open_zip_bytes("mixed.zip", &exported).unwrap();
+        assert!(open_out["warnings"].as_array().unwrap().is_empty(), "{open_out}");
+        let n = reopened.project.channels.len();
+        let sf_path = reopened.project.channels[n - 2].plugin.sample.clone();
+        let wav_path = reopened.project.channels[n - 1].plugin.sample.clone();
+        assert!(reopened.soundfont(&sf_path).is_some());
+        assert!(reopened.sample(&wav_path).is_some());
     }
 }

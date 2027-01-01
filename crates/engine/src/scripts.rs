@@ -538,6 +538,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (restored, selected, undo, redo, None, path);
             s.pattern_ids = pattern_ids;
             s.restore_files(files);
+            s.maybe_reclaim_memory_assets();
             s.view.arrange.armed = armed;
             s.controllers.program = program;
             s.controllers.outbox.truncate(pending);
@@ -582,6 +583,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if typed {
         s.scripts.draft.push(text.trim().to_string());
     }
+    s.maybe_reclaim_memory_assets();
     Ok(json!({"log": runner.entries, "commands": runner.commands, "stopped": stopped, "result": result}))
 }
 
