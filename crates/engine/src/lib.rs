@@ -755,6 +755,8 @@ pub struct Session {
     soundfont_bytes: std::collections::HashMap<String, Arc<[u8]>>,
     /// Original encoded bytes for samples loaded from memory so package export preserves them.
     sample_bytes: std::collections::HashMap<String, Arc<[u8]>>,
+    /// Monotonic counter for unique per-open package namespaces (`package/{id}/`).
+    next_package_id: u64,
     /// Performance mode: on or off, the launch quantisation, the clips' launch modes, the take.
     pub perform: perform::State,
 }
@@ -850,6 +852,7 @@ impl Session {
             memory_assets: std::collections::HashSet::new(),
             soundfont_bytes: std::collections::HashMap::new(),
             sample_bytes: std::collections::HashMap::new(),
+            next_package_id: 0,
             perform: perform::State::default(),
         };
         s.load_samples();
@@ -1083,6 +1086,13 @@ impl Session {
     /// Whether `name` was loaded from in-memory bytes rather than a filesystem path.
     pub(crate) fn is_memory_asset(&self, name: &str) -> bool {
         self.memory_assets.contains(name)
+    }
+
+    /// Allocates a unique in-memory namespace prefix for an opened package so assets from
+    /// distinct packages never collide or overwrite audio referenced by clipboard items.
+    pub(crate) fn next_package_prefix(&mut self) -> String {
+        self.next_package_id = self.next_package_id.wrapping_add(1);
+        format!("package/{}/", self.next_package_id)
     }
 
     /// Registers a parsed SoundFont together with its raw bytes so package export preserves it.
