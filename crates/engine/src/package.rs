@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use loopcraft_audio::{PlayMode, song_secs, ticks_to_secs};
 use loopcraft_audiofile::{
@@ -680,10 +681,12 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
         target.extend(plugin.files().cloned());
     }
 
+    let referenced_samples: Vec<String> = audio_refs.iter().chain(&font_refs).filter(|entry| entry.starts_with(SAMPLES)).cloned().collect();
     let names: Vec<String> =
         archive.names().iter().filter(|entry| entry.starts_with(SAMPLES) && (audio_refs.contains(*entry) || font_refs.contains(*entry))).cloned().collect();
-    // Drop any previously cached audio or audio-editor state for entries reused by this package.
-    s.forget_files(&names);
+    // Drop any previously cached audio, SoundFont or editor state for every referenced package path,
+    // including entries omitted from this archive so stale assets cannot survive silently.
+    s.forget_files(&referenced_samples);
 
     let mut load_warnings = Vec::new();
     let mut failed_entries = BTreeSet::new();
@@ -694,7 +697,7 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
         if font_refs.contains(entry) {
             match loopcraft_audiofile::parse_sf2(&data) {
                 Ok(parsed) => {
-                    s.add_soundfont(entry, parsed);
+                    s.add_soundfont_bytes(entry, parsed, Arc::from(data.as_slice()));
                     entry_loaded = true;
                 }
                 Err(e) => {
@@ -709,6 +712,7 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
             match loopcraft_audiofile::decode(data, ext.as_deref()) {
                 Ok(buf) => {
                     s.add_marked_sample(entry, buf, markers);
+                    s.mark_memory_asset(entry);
                     entry_loaded = true;
                 }
                 Err(e) => {
@@ -727,9 +731,13 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
     // Keep the specific in-memory decode/parse warning rather than a redundant missing-path error.
     warnings.retain(|w| !failed_entries.iter().any(|entry| w.starts_with(&format!("{entry}: "))));
     warnings.extend(load_warnings);
-    s.sync();
+    s.finish_project_open();
     Ok(json!({"folder": Value::Null, "samples": loaded, "warnings": warnings}))
 }
+
+#[cfg(test)]
+#[path = "../../audiofile/src/sf2_fixture.rs"]
+mod sf2_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -2318,12 +2326,15 @@ mod tests {
         assert!(info["warnings"].as_array().unwrap().is_empty(), "{info}");
 
         let mut opened = Session::default();
+        let before_revs = (opened.revision, opened.rack_revision, opened.mixer_revision);
         let out = opened.open_zip_bytes("song.zip", &zip_bytes).unwrap();
         assert!(out["folder"].is_null());
         assert_eq!(out["samples"], 2);
         assert!(out["warnings"].as_array().unwrap().is_empty(), "{out}");
         assert!(opened.path.is_none() && !opened.dirty);
+        assert!(opened.revision > before_revs.0 && opened.rack_revision > before_revs.1 && opened.mixer_revision > before_revs.2);
         let kick_path = opened.project.channels.last().unwrap().plugin.sample.clone();
+        assert!(opened.is_memory_asset(&kick_path));
         assert_eq!(opened.bank.markers.get(&kick_path).map(|m| &m[..]), Some(&[0usize, 1200][..]));
         let ir_path = opened.project.mixer[1].effects[0].plugin.sample.clone();
         assert!(opened.sample(&ir_path).is_some());
@@ -2368,5 +2379,47 @@ mod tests {
         let warnings: Vec<&str> = out["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         let broken_warnings: Vec<_> = warnings.iter().filter(|w| w.starts_with("samples/broken.wav:")).collect();
         assert_eq!(broken_warnings.len(), 1, "expected a single decode warning: {warnings:?}");
+    }
+
+    #[test]
+    fn memory_zip_reexports_soundfonts_and_invalidates_missing_entries() {
+        let mut s = Session::default();
+        s.load_soundfont_bytes("mem/tiny.sf2", &super::sf2_fixture::tiny()).unwrap();
+        run(&mut s, "channel.add", json!({"kind": "sound-font", "sample": "mem/tiny.sf2"}));
+        let (first_zip, first_info) = s.export_zip_bytes().unwrap();
+        assert_eq!(first_info["samples"], 1);
+        assert!(first_info["warnings"].as_array().unwrap().is_empty(), "{first_info}");
+
+        // Open, re-export, and reopen in a fresh session: the SoundFont bytes must survive.
+        let mut mid = Session::default();
+        let mid_out = mid.open_zip_bytes("first.zip", &first_zip).unwrap();
+        assert!(mid_out["warnings"].as_array().unwrap().is_empty(), "{mid_out}");
+        let (second_zip, second_info) = mid.export_zip_bytes().unwrap();
+        assert_eq!(second_info["samples"], 1);
+        assert!(second_info["warnings"].as_array().unwrap().is_empty(), "{second_info}");
+        let mut last = Session::default();
+        let last_out = last.open_zip_bytes("second.zip", &second_zip).unwrap();
+        assert!(last_out["warnings"].as_array().unwrap().is_empty(), "{last_out}");
+        let sf_path = last.project.channels.last().unwrap().plugin.sample.clone();
+        assert!(last.soundfont(&sf_path).is_some() && last.is_memory_asset(&sf_path));
+
+        // Opening a package that references `samples/kick.wav` but omits it clears any prior cached entry
+        // and reports the missing file instead of playing stale audio.
+        let mut a_proj = Project::default();
+        let mut a_plug = Plugin::new(PluginKind::Sampler);
+        a_plug.sample = "samples/kick.wav".into();
+        a_proj.channels.push(Channel { plugin: a_plug, ..Channel::default() });
+        let a_json = serde_json::to_vec(&a_proj).unwrap();
+        let wav = encode_wav(&tone(150.0), WavFormat::Pcm16);
+        let zip_a = zip::write(&[(PROJECT_ENTRY, a_json.as_slice()), ("samples/kick.wav", wav.as_slice())]).unwrap();
+        let zip_b = zip::write(&[(PROJECT_ENTRY, a_json.as_slice())]).unwrap();
+
+        let mut holder = Session::default();
+        holder.open_zip_bytes("a.zip", &zip_a).unwrap();
+        assert!(holder.sample("samples/kick.wav").is_some());
+        let out_b = holder.open_zip_bytes("b.zip", &zip_b).unwrap();
+        assert!(holder.sample("samples/kick.wav").is_none());
+        let warnings: Vec<&str> = out_b["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings.iter().any(|w| w.starts_with("samples/kick.wav:")), "{warnings:?}");
     }
 }
