@@ -511,19 +511,17 @@ pub(crate) fn dropped_files(app: &mut LoopcraftApp, files: Vec<craft::ui::contra
                         }
                     }
                     "soundfont" => {
-                        let key = unique_memory_path(&name, &bytes);
-                        if let Err(e) = app.session.load_soundfont_bytes(&key, &bytes) {
-                            app.status = e.to_string();
-                        } else {
-                            crate::payload::open_file(app, &key, kind);
+                        let safe = safe_filename(&name);
+                        match app.session.load_soundfont_bytes(&safe, &bytes) {
+                            Ok(key) => crate::payload::open_file(app, &key, kind),
+                            Err(e) => app.status = e.to_string(),
                         }
                     }
                     _ => {
-                        let key = unique_memory_path(&name, &bytes);
-                        if let Err(e) = app.session.load_sample_bytes(&key, bytes) {
-                            app.status = e.to_string();
-                        } else {
-                            crate::payload::open_file(app, &key, kind);
+                        let safe = safe_filename(&name);
+                        match app.session.load_sample_bytes(&safe, bytes) {
+                            Ok(key) => crate::payload::open_file(app, &key, kind),
+                            Err(e) => app.status = e.to_string(),
                         }
                     }
                 }
@@ -536,15 +534,20 @@ fn is_ext(name: &str, ext: &str) -> bool {
     std::path::Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// Allocates a content-addressed internal asset key while preserving the file's basename and
-/// extension for display, kind detection, and decoding.
-fn unique_memory_path(filename: &str, bytes: &[u8]) -> String {
+/// Strips directory separators and control characters from a picked or dropped file name.
+fn safe_filename(filename: &str) -> String {
     let base: String = std::path::Path::new(filename)
         .file_name()
         .and_then(|n| n.to_str())
         .map(|s| s.chars().filter(|c| !c.is_control() && *c != '/' && *c != '\\').collect())
         .unwrap_or_default();
-    let base = if base.is_empty() { "import".to_owned() } else { base };
+    if base.is_empty() { "import".to_owned() } else { base }
+}
+
+/// Allocates a content-addressed internal asset key while preserving the file's basename and
+/// extension for display, kind detection, and decoding.
+fn unique_memory_path(filename: &str, bytes: &[u8]) -> String {
+    let base = safe_filename(filename);
     loopcraft_engine::memory_asset_key("browser", &base, bytes)
 }
 
@@ -950,17 +953,17 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
         Then::Run("file.open", _, let_go) => open_bytes(app, false, name, bytes, let_go),
         Then::Run("file.openZip", _, let_go) => open_bytes(app, true, name, bytes, let_go),
         Then::Run("file.importSample", mut params, _) => {
-            let key = unique_memory_path(&name, &bytes);
+            let safe = safe_filename(&name);
             if is_ext(&name, "sf2") {
-                match app.session.load_soundfont_bytes(&key, &bytes) {
-                    Ok(()) => {
+                match app.session.load_soundfont_bytes(&safe, &bytes) {
+                    Ok(key) => {
                         app.exec("channel.add", crate::payload::channel_for(&key, "soundfont"));
                     }
                     Err(e) => app.status = e.to_string(),
                 }
             } else {
-                match app.session.load_sample_bytes(&key, bytes) {
-                    Ok(()) => {
+                match app.session.load_sample_bytes(&safe, bytes) {
+                    Ok(key) => {
                         set_param(&mut params, "path", json!(key));
                         app.invoke_with("file.importSample", params);
                     }
@@ -969,13 +972,28 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::Run("channel.sample", mut params, _) => {
-            let key = unique_memory_path(&name, &bytes);
             let target = params["channel"].as_u64().map_or(app.session.channel, |c| c as usize);
-            let is_font =
-                app.session.project.channels.get(target).is_some_and(|ch| ch.plugin.kind == loopcraft_project::PluginKind::SoundFont) || is_ext(&name, "sf2");
-            let loaded = if is_font { app.session.load_soundfont_bytes(&key, &bytes) } else { app.session.load_sample_bytes(&key, bytes) };
+            let Some(kind) = app.session.project.channels.get(target).map(|ch| ch.plugin.kind) else {
+                app.status = format!("channel {target} does not exist");
+                return;
+            };
+            let is_sf2 = is_ext(&name, "sf2");
+            let safe = safe_filename(&name);
+            let loaded = if kind == loopcraft_project::PluginKind::SoundFont {
+                if !is_sf2 {
+                    app.status = format!("{name}: a {} channel only loads SoundFont (.sf2) files", kind.label());
+                    return;
+                }
+                app.session.load_soundfont_bytes(&safe, &bytes)
+            } else {
+                if is_sf2 {
+                    app.status = format!("{name}: a {} channel cannot load a SoundFont (.sf2)", kind.label());
+                    return;
+                }
+                app.session.load_sample_bytes(&safe, bytes)
+            };
             match loaded {
-                Ok(()) => {
+                Ok(key) => {
                     set_param(&mut params, "path", json!(key));
                     app.invoke_with("channel.sample", params);
                 }
@@ -983,9 +1001,9 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::Run("pads.load", mut params, _) => {
-            let key = unique_memory_path(&name, &bytes);
-            match app.session.load_sample_bytes(&key, bytes) {
-                Ok(()) => {
+            let safe = safe_filename(&name);
+            match app.session.load_sample_bytes(&safe, bytes) {
+                Ok(key) => {
                     set_param(&mut params, "path", json!(key));
                     app.invoke_with("pads.load", params);
                 }
@@ -993,9 +1011,9 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::Set(id, mut params, field) => {
-            let key = unique_memory_path(&name, &bytes);
-            match app.session.load_sample_bytes(&key, bytes) {
-                Ok(()) => {
+            let safe = safe_filename(&name);
+            match app.session.load_sample_bytes(&safe, bytes) {
+                Ok(key) => {
                     set_param(&mut params, field, json!(key));
                     app.exec(id, params);
                 }
@@ -1016,9 +1034,9 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::SoundFont(expected) => {
-            let key = unique_memory_path(&name, &bytes);
-            match app.session.load_soundfont_bytes(&key, &bytes) {
-                Ok(()) => {
+            let safe = safe_filename(&name);
+            match app.session.load_soundfont_bytes(&safe, &bytes) {
+                Ok(key) => {
                     if let Some(dialog) = app.session.view.midi_import.as_mut()
                         && crate::midiimport::params_of(dialog) == expected
                     {
@@ -1212,7 +1230,7 @@ mod tests {
         rig.frames(3);
         assert_eq!(rig.app().session.project.channels.len(), before_channels + 1);
         let clap_key = rig.app().session.project.channels.last().unwrap().plugin.sample.clone();
-        assert!(clap_key.starts_with("browser/") && clap_key.ends_with("/clap.wav"), "{clap_key}");
+        assert!(clap_key.starts_with("memory/") && clap_key.ends_with("/clap.wav"), "{clap_key}");
         assert_eq!(rig.app().session.project.channels.last().unwrap().name, "clap");
         assert!(rig.app().session.sample(&clap_key).is_some());
 
@@ -1281,7 +1299,7 @@ mod tests {
         // Dropped audio and MIDI bytes import without filesystem paths, using distinct keys.
         dropped_files(rig.h.state_mut(), vec![drop_file("snare.wav", wav_bytes())]);
         let snare_key = rig.app().session.project.channels.last().unwrap().plugin.sample.clone();
-        assert!(snare_key.starts_with("browser/") && snare_key.ends_with("/snare.wav"), "{snare_key}");
+        assert!(snare_key.starts_with("memory/") && snare_key.ends_with("/snare.wav"), "{snare_key}");
         assert!(rig.app().session.sample(&snare_key).is_some());
         dropped_files(rig.h.state_mut(), vec![drop_file("drop.mid", midi_bytes())]);
         let drop_midi_key = rig.app().session.view.midi_import.as_ref().map(|d| d.path.clone()).unwrap_or_default();
@@ -1457,11 +1475,54 @@ mod tests {
         rig_b.frames(3);
         let key_b = rig_b.app().session.project.channels.last().unwrap().plugin.sample.clone();
         assert_ne!(key_a, key_b);
-        assert!(key_a.starts_with("browser/") && key_a.ends_with("/kick.wav"));
-        assert!(key_b.starts_with("browser/") && key_b.ends_with("/kick.wav"));
+        assert!(key_a.starts_with("memory/") && key_a.ends_with("/kick.wav"));
+        assert!(key_b.starts_with("memory/") && key_b.ends_with("/kick.wav"));
 
         assert!(FileDialog::Save.browser_unsupported_reason().is_some());
         assert!(FileDialog::ExportFolder.browser_unsupported_reason().is_some());
         assert!(FileDialog::Open.browser_unsupported_reason().is_none());
+    }
+
+    #[test]
+    fn reimporting_identical_browser_sample_preserves_pending_audio_edits() {
+        let mut rig = Rig::with(Session::default(), 0.05);
+        let kick = wav_bytes_repeats(32);
+        rig.files().queue(Picked::Contents(vec![("kick.wav".into(), kick.clone())]));
+        rig.h.state_mut().invoke("file.importSample");
+        rig.frames(3);
+        let ch = rig.app().session.channel;
+        rig.run("audio.edit", json!({"channel": ch}));
+        rig.run("audio.op", json!({"op": "reverse"}));
+        assert!(rig.app().session.editor_pending());
+
+        // Re-importing identical bytes via picker must preserve pending edits.
+        rig.files().queue(Picked::Contents(vec![("kick.wav".into(), kick.clone())]));
+        rig.h.state_mut().invoke("file.importSample");
+        rig.frames(3);
+        assert!(rig.app().session.editor_pending(), "picker re-import must keep pending edits");
+
+        // Re-importing identical bytes via drag-and-drop must also preserve pending edits.
+        let mut file = OsFile::default();
+        file.name = "kick.wav".into();
+        file.bytes = Some(Arc::from(kick));
+        dropped_files(rig.h.state_mut(), vec![file]);
+        assert!(rig.app().session.editor_pending(), "drop re-import must keep pending edits");
+    }
+
+    #[test]
+    fn channel_sample_rejects_soundfont_for_audio_channel() {
+        let mut rig = Rig::with(Session::default(), 0.05);
+        rig.files().queue(Picked::Contents(vec![("kick.wav".into(), wav_bytes_repeats(32))]));
+        rig.h.state_mut().invoke("file.importSample");
+        rig.frames(3);
+        let ch = rig.app().session.channel;
+        let orig_sample = rig.app().session.project.channels[ch].plugin.sample.clone();
+
+        rig.files().queue(Picked::Contents(vec![("gm.sf2".into(), b"RIFF".to_vec())]));
+        rig.h.state_mut().pick(FileDialog::ImportAudio, Then::Run("channel.sample", json!({"channel": ch}), None));
+        rig.frames(3);
+        assert!(rig.app().status.contains("SoundFont"), "{}", rig.app().status);
+        assert_eq!(rig.app().session.project.channels[ch].plugin.sample, orig_sample);
+        assert!(rig.app().session.sample(&orig_sample).is_some());
     }
 }
