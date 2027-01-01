@@ -198,8 +198,12 @@ pub(crate) struct Pending {
     after_save: Option<Waiting>,
     /// The command that closes the project renders still run for.
     jobs: Option<Waiting>,
-    /// Bytes waiting behind an unsaved-changes or render-job prompt for a browser open or drop.
-    staged_open: Option<StagedOpen>,
+    /// Counter for unique browser-imported asset keys so two imports sharing a name never collide.
+    next_import_id: u64,
+    /// Counter for ID-bound staged byte opens so concurrent prompts cannot cross-wire continuations.
+    next_staged_id: u64,
+    /// Bytes waiting behind an unsaved-changes or render-job prompt, keyed by staged open ID.
+    staged_opens: std::collections::BTreeMap<u64, StagedOpen>,
     /// The save (`preset.save` or `file.saveAsTemplate`) and its parameters while the user is asked
     /// whether to replace their preset or template of that name, with the project open then and,
     /// for a template, the file asked about, extension and all.
@@ -251,6 +255,19 @@ impl Pending {
     pub(crate) fn ask_file(&mut self, dialog: FileDialog, then: Waiting<Then>) {
         self.ask = Some((dialog, then));
     }
+
+    fn stage_open(&mut self, staged: StagedOpen) -> u64 {
+        self.next_staged_id = self.next_staged_id.wrapping_add(1);
+        let id = self.next_staged_id;
+        self.staged_opens.insert(id, staged);
+        id
+    }
+
+    fn discard_staged_if_matching(&mut self, params: &Value) {
+        if let Some(id) = params.get("_staged").and_then(Value::as_u64) {
+            self.staged_opens.remove(&id);
+        }
+    }
 }
 
 /// Opens the question `dialog`. The one of its kind that it replaces is cancelled, which is no answer
@@ -274,8 +291,8 @@ pub(crate) fn ask(app: &mut LoopcraftApp, title: &str, text: &str, command: &'st
 
 /// Asks about the renders still running before `id` closes their project.
 pub(crate) fn ask_jobs(app: &mut LoopcraftApp, id: &str, params: Value) {
-    if params.get("_staged").is_none() {
-        app.pending.staged_open = None;
+    if let Some(old) = app.pending.jobs.as_ref().map(|w| &w.then.1).cloned() {
+        app.pending.discard_staged_if_matching(&old);
     }
     let prompt = StandardPrompt::custom("A render is still running in the background.")
         .title("Still rendering")
@@ -292,8 +309,8 @@ pub(crate) fn ask_jobs(app: &mut LoopcraftApp, id: &str, params: Value) {
 
 /// Asks about unsaved work before `id` throws it away: Save, Don't Save or Cancel.
 pub(crate) fn ask_unsaved(app: &mut LoopcraftApp, id: &str, params: Value) {
-    if params.get("_staged").is_none() {
-        app.pending.staged_open = None;
+    if let Some(old) = app.pending.unsaved.as_ref().map(|w| &w.then.1).cloned() {
+        app.pending.discard_staged_if_matching(&old);
     }
     let scope = if id == "file.exit" { CloseScope::Quit } else { CloseScope::Close };
     let name = project_name(app);
@@ -452,24 +469,27 @@ pub(crate) fn dropped_files(app: &mut LoopcraftApp, files: Vec<craft::ui::contra
                 match kind {
                     "project" => open_bytes(app, false, name, bytes, None),
                     "midi" => {
-                        if let Err(e) = app.session.add_midi_bytes(&name, bytes) {
+                        let key = unique_memory_path(app, &name);
+                        if let Err(e) = app.session.add_midi_bytes(&key, bytes) {
                             app.status = e.to_string();
                         } else {
-                            crate::payload::open_file(app, &name, kind);
+                            crate::payload::open_file(app, &key, kind);
                         }
                     }
                     "soundfont" => {
-                        if let Err(e) = app.session.load_soundfont_bytes(&name, &bytes) {
+                        let key = unique_memory_path(app, &name);
+                        if let Err(e) = app.session.load_soundfont_bytes(&key, &bytes) {
                             app.status = e.to_string();
                         } else {
-                            crate::payload::open_file(app, &name, kind);
+                            crate::payload::open_file(app, &key, kind);
                         }
                     }
                     _ => {
-                        if let Err(e) = app.session.load_sample_bytes(&name, bytes) {
+                        let key = unique_memory_path(app, &name);
+                        if let Err(e) = app.session.load_sample_bytes(&key, bytes) {
                             app.status = e.to_string();
                         } else {
-                            crate::payload::open_file(app, &name, kind);
+                            crate::payload::open_file(app, &key, kind);
                         }
                     }
                 }
@@ -482,9 +502,22 @@ fn is_ext(name: &str, ext: &str) -> bool {
     std::path::Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
+/// Allocates a unique internal asset key while preserving the file's basename and extension for
+/// display, kind detection, and decoding.
+fn unique_memory_path(app: &mut LoopcraftApp, filename: &str) -> String {
+    let base: String = std::path::Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.chars().filter(|c| !c.is_control() && *c != '/' && *c != '\\').collect())
+        .unwrap_or_default();
+    let base = if base.is_empty() { "import".to_owned() } else { base };
+    app.pending.next_import_id = app.pending.next_import_id.wrapping_add(1);
+    format!("browser/{}/{base}", app.pending.next_import_id)
+}
+
 /// Continues a byte-based open that waited behind an unsaved-changes or render-job prompt.
-pub(crate) fn run_staged_open(app: &mut LoopcraftApp) {
-    let Some(staged) = app.pending.staged_open.take() else {
+pub(crate) fn run_staged_open(app: &mut LoopcraftApp, id: u64) {
+    let Some(staged) = app.pending.staged_opens.remove(&id) else {
         app.pending.take_confirmed();
         return;
     };
@@ -577,8 +610,8 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
                     waiting.run(app, |app, (id, params)| go_on(app, &id, params, &asked_at));
                 }
             }
-            (_, Some(waiting)) if waiting.then.1.get("_staged").is_some() => {
-                app.pending.staged_open = None;
+            (_, Some(waiting)) => {
+                app.pending.discard_staged_if_matching(&waiting.then.1);
             }
             _ => {}
         }
@@ -624,8 +657,8 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
                     });
                 }
             }
-            (_, Some(jobs), _) if jobs.then.1.get("_staged").is_some() => {
-                app.pending.staged_open = None;
+            (_, Some(jobs), _) => {
+                app.pending.discard_staged_if_matching(&jobs.then.1);
             }
             _ => {}
         }
@@ -866,17 +899,18 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
         Then::Run("file.open", _, let_go) => open_bytes(app, false, name, bytes, let_go),
         Then::Run("file.openZip", _, let_go) => open_bytes(app, true, name, bytes, let_go),
         Then::Run("file.importSample", mut params, _) => {
+            let key = unique_memory_path(app, &name);
             if is_ext(&name, "sf2") {
-                match app.session.load_soundfont_bytes(&name, &bytes) {
+                match app.session.load_soundfont_bytes(&key, &bytes) {
                     Ok(()) => {
-                        app.exec("channel.add", crate::payload::channel_for(&name, "soundfont"));
+                        app.exec("channel.add", crate::payload::channel_for(&key, "soundfont"));
                     }
                     Err(e) => app.status = e.to_string(),
                 }
             } else {
-                match app.session.load_sample_bytes(&name, bytes) {
+                match app.session.load_sample_bytes(&key, bytes) {
                     Ok(()) => {
-                        set_param(&mut params, "path", json!(name));
+                        set_param(&mut params, "path", json!(key));
                         app.invoke_with("file.importSample", params);
                     }
                     Err(e) => app.status = e.to_string(),
@@ -884,52 +918,65 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::Run("channel.sample", mut params, _) => {
+            let key = unique_memory_path(app, &name);
             let target = params["channel"].as_u64().map_or(app.session.channel, |c| c as usize);
             let is_font =
                 app.session.project.channels.get(target).is_some_and(|ch| ch.plugin.kind == loopcraft_project::PluginKind::SoundFont) || is_ext(&name, "sf2");
-            let loaded = if is_font { app.session.load_soundfont_bytes(&name, &bytes) } else { app.session.load_sample_bytes(&name, bytes) };
+            let loaded = if is_font { app.session.load_soundfont_bytes(&key, &bytes) } else { app.session.load_sample_bytes(&key, bytes) };
             match loaded {
                 Ok(()) => {
-                    set_param(&mut params, "path", json!(name));
+                    set_param(&mut params, "path", json!(key));
                     app.invoke_with("channel.sample", params);
                 }
                 Err(e) => app.status = e.to_string(),
             }
         }
-        Then::Run("pads.load", mut params, _) => match app.session.load_sample_bytes(&name, bytes) {
-            Ok(()) => {
-                set_param(&mut params, "path", json!(name));
-                app.invoke_with("pads.load", params);
-            }
-            Err(e) => app.status = e.to_string(),
-        },
-        Then::Set(id, mut params, field) => match app.session.load_sample_bytes(&name, bytes) {
-            Ok(()) => {
-                set_param(&mut params, field, json!(name));
-                app.exec(id, params);
-            }
-            Err(e) => app.status = e.to_string(),
-        },
-        Then::Run("file.importMidi", mut params, let_go) => match app.session.add_midi_bytes(&name, bytes) {
-            Ok(()) => {
-                set_param(&mut params, "path", json!(name));
-                match let_go {
-                    Some(work) => go_on(app, "file.importMidi", params, &work),
-                    None => app.invoke_with("file.importMidi", params),
+        Then::Run("pads.load", mut params, _) => {
+            let key = unique_memory_path(app, &name);
+            match app.session.load_sample_bytes(&key, bytes) {
+                Ok(()) => {
+                    set_param(&mut params, "path", json!(key));
+                    app.invoke_with("pads.load", params);
                 }
+                Err(e) => app.status = e.to_string(),
             }
-            Err(e) => app.status = e.to_string(),
-        },
-        Then::SoundFont(expected) => match app.session.load_soundfont_bytes(&name, &bytes) {
-            Ok(()) => {
-                if let Some(dialog) = app.session.view.midi_import.as_mut()
-                    && crate::midiimport::params_of(dialog) == expected
-                {
-                    dialog.options.soundfont = name;
+        }
+        Then::Set(id, mut params, field) => {
+            let key = unique_memory_path(app, &name);
+            match app.session.load_sample_bytes(&key, bytes) {
+                Ok(()) => {
+                    set_param(&mut params, field, json!(key));
+                    app.exec(id, params);
                 }
+                Err(e) => app.status = e.to_string(),
             }
-            Err(e) => app.status = e.to_string(),
-        },
+        }
+        Then::Run("file.importMidi", mut params, let_go) => {
+            let key = unique_memory_path(app, &name);
+            match app.session.add_midi_bytes(&key, bytes) {
+                Ok(()) => {
+                    set_param(&mut params, "path", json!(key));
+                    match let_go {
+                        Some(work) => go_on(app, "file.importMidi", params, &work),
+                        None => app.invoke_with("file.importMidi", params),
+                    }
+                }
+                Err(e) => app.status = e.to_string(),
+            }
+        }
+        Then::SoundFont(expected) => {
+            let key = unique_memory_path(app, &name);
+            match app.session.load_soundfont_bytes(&key, &bytes) {
+                Ok(()) => {
+                    if let Some(dialog) = app.session.view.midi_import.as_mut()
+                        && crate::midiimport::params_of(dialog) == expected
+                    {
+                        dialog.options.soundfont = key;
+                    }
+                }
+                Err(e) => app.status = e.to_string(),
+            }
+        }
         Then::Run("channel.loadState", params, _) => {
             let channel = params["channel"].as_u64().map(|c| c as usize);
             match app.session.load_channel_state_bytes(channel, &name, &bytes) {
@@ -963,16 +1010,16 @@ fn open_bytes(app: &mut LoopcraftApp, zip_only: bool, name: String, bytes: Vec<u
 fn open_bytes_with_confirmed(app: &mut LoopcraftApp, zip_only: bool, name: String, bytes: Vec<u8>, confirmed: bool) {
     let cmd = if zip_only { "file.openZip" } else { "file.open" };
     if app.session.jobs.busy() {
-        app.pending.staged_open = Some(StagedOpen { zip_only, name, bytes });
-        ask_jobs(app, cmd, json!({"_staged": true}));
+        let id = app.pending.stage_open(StagedOpen { zip_only, name, bytes });
+        ask_jobs(app, cmd, json!({"_staged": id}));
         return;
     }
     if !confirmed {
         app.take_in_work();
         if app.has_unsaved_work() {
             app.pending.plugins_asked_at = None;
-            app.pending.staged_open = Some(StagedOpen { zip_only, name, bytes });
-            ask_unsaved(app, cmd, json!({"_staged": true}));
+            let id = app.pending.stage_open(StagedOpen { zip_only, name, bytes });
+            ask_unsaved(app, cmd, json!({"_staged": id}));
             return;
         }
     }
@@ -1065,11 +1112,15 @@ mod tests {
     fn project_bytes(bpm: f64) -> Vec<u8> {
         let mut s = Session::default();
         s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
-        s.project_json_bytes().unwrap()
+        s.project_json_bytes().unwrap().0
     }
 
     fn wav_bytes() -> Vec<u8> {
-        let buf = AudioBuffer { sample_rate: 44100, channels: vec![[0.0, 0.25, -0.25, 0.0].repeat(64)] };
+        wav_bytes_repeats(64)
+    }
+
+    fn wav_bytes_repeats(repeats: usize) -> Vec<u8> {
+        let buf = AudioBuffer { sample_rate: 44100, channels: vec![[0.0, 0.25, -0.25, 0.0].repeat(repeats)] };
         loopcraft_audiofile::encode_wav(&buf, loopcraft_audiofile::WavFormat::Pcm16)
     }
 
@@ -1103,19 +1154,23 @@ mod tests {
         let packed_sample = rig.app().session.project.channels.last().unwrap().plugin.sample.clone();
         assert!(rig.app().session.sample(&packed_sample).is_some());
 
-        // Import an audio sample from Picked::Contents.
+        // Import an audio sample from Picked::Contents under a unique internal key.
         let before_channels = rig.app().session.project.channels.len();
         rig.files().queue(Picked::Contents(vec![("clap.wav".into(), wav_bytes())]));
         rig.h.state_mut().invoke("file.importSample");
         rig.frames(3);
         assert_eq!(rig.app().session.project.channels.len(), before_channels + 1);
-        assert!(rig.app().session.sample("clap.wav").is_some());
+        let clap_key = rig.app().session.project.channels.last().unwrap().plugin.sample.clone();
+        assert!(clap_key.starts_with("browser/") && clap_key.ends_with("/clap.wav"), "{clap_key}");
+        assert_eq!(rig.app().session.project.channels.last().unwrap().name, "clap");
+        assert!(rig.app().session.sample(&clap_key).is_some());
 
         // Import MIDI from Picked::Contents opens the MIDI import dialog.
         rig.files().queue(Picked::Contents(vec![("riff.mid".into(), midi_bytes())]));
         rig.h.state_mut().invoke("file.importMidi");
         rig.frames(3);
-        assert_eq!(rig.app().session.view.midi_import.as_ref().map(|d| d.path.as_str()), Some("riff.mid"));
+        let midi_key = rig.app().session.view.midi_import.as_ref().map(|d| d.path.clone()).unwrap_or_default();
+        assert!(midi_key.starts_with("browser/") && midi_key.ends_with("/riff.mid"), "{midi_key}");
         rig.h.state_mut().session.view.midi_import = None;
 
         // Load channel and mixer states from Picked::Contents with undo support.
@@ -1172,10 +1227,76 @@ mod tests {
         assert_eq!(rig.app().session.project.tempo, 150.0);
         assert!(rig.app().session.path.is_none() && !rig.app().session.dirty);
 
-        // Dropped audio and MIDI bytes import without filesystem paths.
+        // Dropped audio and MIDI bytes import without filesystem paths, using distinct keys.
         dropped_files(rig.h.state_mut(), vec![drop_file("snare.wav", wav_bytes())]);
-        assert!(rig.app().session.sample("snare.wav").is_some());
+        let snare_key = rig.app().session.project.channels.last().unwrap().plugin.sample.clone();
+        assert!(snare_key.starts_with("browser/") && snare_key.ends_with("/snare.wav"), "{snare_key}");
+        assert!(rig.app().session.sample(&snare_key).is_some());
         dropped_files(rig.h.state_mut(), vec![drop_file("drop.mid", midi_bytes())]);
-        assert_eq!(rig.app().session.view.midi_import.as_ref().map(|d| d.path.as_str()), Some("drop.mid"));
+        let drop_midi_key = rig.app().session.view.midi_import.as_ref().map(|d| d.path.clone()).unwrap_or_default();
+        assert!(drop_midi_key.starts_with("browser/") && drop_midi_key.ends_with("/drop.mid"), "{drop_midi_key}");
+    }
+
+    #[test]
+    fn duplicate_browser_filenames_keep_distinct_assets() {
+        let mut rig = Rig::with(Session::default(), 0.05);
+        rig.files().queue(Picked::Contents(vec![("kick.wav".into(), wav_bytes_repeats(32))]));
+        rig.h.state_mut().invoke("file.importSample");
+        rig.frames(3);
+        let first_idx = rig.app().session.project.channels.len() - 1;
+        let first_key = rig.app().session.project.channels[first_idx].plugin.sample.clone();
+        assert_eq!(rig.app().session.sample(&first_key).unwrap().frames(), 128);
+
+        rig.files().queue(Picked::Contents(vec![("kick.wav".into(), wav_bytes_repeats(80))]));
+        rig.h.state_mut().invoke("file.importSample");
+        rig.frames(3);
+        let second_key = rig.app().session.project.channels.last().unwrap().plugin.sample.clone();
+        assert_ne!(first_key, second_key);
+        assert_eq!(rig.app().session.sample(&first_key).unwrap().frames(), 128);
+        assert_eq!(rig.app().session.sample(&second_key).unwrap().frames(), 320);
+    }
+
+    #[test]
+    fn staged_byte_opens_stay_bound_to_their_own_job_continuation() {
+        let dir = crate::rig::sandbox("staged-open-jobs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::default();
+        session.execute("file.openDemo", &json!({})).unwrap();
+        session.jobs.sliced = true;
+        // A long song ensures the sliced render stays active across the prompt frames.
+        session.execute("playlist.addClip", &json!({"start": loopcraft_project::PPQ * 4 * 200})).unwrap();
+        session.dirty = false;
+        let out = dir.join("mix.wav");
+        session.execute("file.export", &json!({"path": out.to_str().unwrap(), "background": true, "mode": "song"})).unwrap();
+        let mut rig = Rig::with(session, 0.25);
+        assert!(rig.app().session.jobs.busy());
+
+        let drop_file = |name: &str, bytes: Vec<u8>| {
+            let mut file = OsFile::default();
+            file.name = name.into();
+            file.bytes = Some(Arc::from(bytes));
+            file
+        };
+        // Drop project A and choose Wait.
+        dropped_files(rig.h.state_mut(), vec![drop_file("a.loopproj", project_bytes(125.0))]);
+        rig.frames(2);
+        rig.click("confirm.wait");
+        rig.frames(2);
+        // Drop project B and choose Keep working: A's staged bytes must stay queued.
+        dropped_files(rig.h.state_mut(), vec![drop_file("b.loopproj", project_bytes(160.0))]);
+        rig.frames(2);
+        rig.click("confirm.keepworking");
+        rig.frames(2);
+
+        while rig.app().session.jobs.busy() {
+            rig.h.state_mut().session.poll_jobs();
+        }
+        rig.frames(4);
+        if rig.app().dialogs.is_open::<HostedUnsavedChangesDialog>() {
+            rig.click("confirm.dontSave");
+            rig.frames(3);
+        }
+        assert_eq!(rig.app().session.project.tempo, 125.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
