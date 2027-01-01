@@ -1303,6 +1303,10 @@ impl LoopcraftApp {
     /// [`Self::invoke`] with parameters (an object) that are known already: a path among them is
     /// not asked for.
     pub(crate) fn invoke_with(&mut self, id: &str, mut params: Value) {
+        if params.get("_staged").is_some() && matches!(id, "file.open" | "file.openZip") {
+            dialogs::run_staged_open(self);
+            return;
+        }
         let dialog = match id {
             "file.open" => Some((FileDialog::Open, "file.open")),
             "file.saveAs" => Some((FileDialog::Save, "file.saveAs")),
