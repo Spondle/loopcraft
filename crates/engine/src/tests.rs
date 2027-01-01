@@ -1278,7 +1278,12 @@ fn in_memory_midi_bytes_round_trip_evict_and_respect_grants() {
     assert!(target.midi_bytes(&format!("mem/{MAX_MEMORY_MIDI_FILES}.mid")).is_some());
 
     // Total byte budget evicts older entries even when count is below MAX_MEMORY_MIDI_FILES.
-    let big = vec![0u8; 40 << 20];
+    // Build a valid SMF containing an unknown chunk of ~40 MiB so parsing succeeds in O(1).
+    let pad_len = 40u32 << 20;
+    let mut big = Vec::with_capacity(30 + pad_len as usize);
+    big.extend_from_slice(b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x04\0\xff\x2f\0XTRA");
+    big.extend_from_slice(&pad_len.to_be_bytes());
+    big.resize(big.len() + pad_len as usize, 0);
     target.add_midi_bytes("mem/big1.mid", big.clone()).unwrap();
     target.add_midi_bytes("mem/big2.mid", big).unwrap();
     assert!(target.midi_bytes("mem/big1.mid").is_none());
@@ -1311,4 +1316,102 @@ fn load_channel_state_bytes_reconciles_automation_editor_indices() {
     assert_eq!(s.view.automation.clip, Some(0));
     assert_eq!(s.view.automation.props, Some(0));
     assert_eq!(s.project.automation[0], curve_b);
+}
+
+#[test]
+fn add_soundfont_clears_stale_soundfont_bytes() {
+    let mut s = Session::default();
+    let sf2 = sf2_fixture::tiny();
+    s.load_soundfont_bytes("mem/font.sf2", &sf2).unwrap();
+    assert!(s.soundfont_bytes("mem/font.sf2").is_some());
+    let replacement = loopcraft_audiofile::parse_sf2(&sf2).unwrap();
+    s.add_soundfont("mem/font.sf2", replacement);
+    assert!(s.soundfont("mem/font.sf2").is_some());
+    assert!(s.soundfont_bytes("mem/font.sf2").is_none());
+}
+
+#[test]
+fn restore_files_restores_memory_assets_and_soundfont_bytes() {
+    let mut s = Session::default();
+    let sf2 = sf2_fixture::tiny();
+    s.load_soundfont_bytes("mem/font.sf2", &sf2).unwrap();
+    run(&mut s, "channel.add", json!({"kind": "sound-font", "name": "Font"}));
+    Arc::make_mut(&mut s.project).channels[s.channel].plugin.sample = "mem/font.sf2".into();
+    let snap = s.snapshot_files();
+    s.forget_files(&["mem/font.sf2".into()]);
+    assert!(!s.is_memory_asset("mem/font.sf2"));
+    assert!(s.soundfont_bytes("mem/font.sf2").is_none());
+    assert!(s.soundfont("mem/font.sf2").is_none());
+    s.restore_files(snap);
+    assert!(s.is_memory_asset("mem/font.sf2"));
+    assert_eq!(s.soundfont_bytes("mem/font.sf2").map(|b| &b[..]), Some(sf2.as_slice()));
+    assert!(s.soundfont("mem/font.sf2").is_some());
+}
+
+#[test]
+fn run_undoable_enforces_may_bring_in_grants_and_rolls_back() {
+    let grants = craft_mcp::roots::Roots::new(&[], &[]).unwrap();
+    let mut s = Session::held(grants);
+    let before = s.project.clone();
+    let hosted_path = "/tmp/loopcraft-nonexistent-plugin.clap".to_string();
+    let res = s.run_undoable("channel.loadState", "Load channel state…", |s| {
+        let ch = &mut Arc::make_mut(&mut s.project).channels[0];
+        ch.plugin = loopcraft_project::Plugin::of_hosted(
+            loopcraft_project::Hosted {
+                format: loopcraft_project::Format::Clap,
+                path: hosted_path.clone(),
+                id: "test.plugin".into(),
+                name: "Test".into(),
+                vendor: String::new(),
+                state: String::new(),
+                uid: 0,
+            },
+            true,
+        );
+        Ok(json!({}))
+    });
+    assert!(res.is_err(), "expected may_bring_in refusal outside grants");
+    assert_eq!(s.project, before);
+}
+
+#[test]
+fn add_midi_bytes_validates_before_evicting_and_protects_open_dialog() {
+    let mut s = Session::default();
+    run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Keys"}));
+    run(&mut s, "note.add", json!({"start": 0, "len": 96, "key": 60}));
+    let (midi_bytes, _) = s.export_midi_bytes(&json!({"what": "pattern"})).unwrap();
+
+    let mut target = Session::default();
+    target.add_midi_bytes("mem/active.mid", midi_bytes.clone()).unwrap();
+    run(&mut target, "view.midiImport", json!({"path": "mem/active.mid"}));
+
+    // Invalid oversized/corrupt bytes must fail without evicting the active dialog's file.
+    assert!(target.add_midi_bytes("mem/corrupt.mid", b"not a midi file".to_vec()).is_err());
+    assert!(target.midi_bytes("mem/active.mid").is_some());
+
+    // Filling past MAX_MEMORY_MIDI_FILES must never evict the open dialog's file.
+    for i in 0..=MAX_MEMORY_MIDI_FILES + 2 {
+        target.add_midi_bytes(&format!("mem/other-{i}.mid"), midi_bytes.clone()).unwrap();
+    }
+    assert!(target.midi_bytes("mem/active.mid").is_some());
+    assert!(target.midi_bytes("mem/other-0.mid").is_none());
+}
+
+#[test]
+fn load_files_skips_disk_for_unloaded_memory_asset() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-mem-skip-disk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav_path = dir.join("disk.wav");
+    let buf = loopcraft_dsp::AudioBuffer { sample_rate: 44100, channels: vec![vec![0.1, 0.2, -0.1, 0.0]] };
+    std::fs::write(&wav_path, loopcraft_audiofile::encode_wav(&buf, loopcraft_audiofile::WavFormat::Pcm16)).unwrap();
+    let path_str = wav_path.to_str().unwrap().to_string();
+
+    let mut s = Session::default();
+    run(&mut s, "channel.add", json!({"kind": "sampler", "name": "Disk"}));
+    Arc::make_mut(&mut s.project).channels[s.channel].plugin.sample = path_str.clone();
+    s.mark_memory_asset(&path_str);
+    let warnings = s.load_samples();
+    assert!(s.sample(&path_str).is_none(), "memory asset must never fall back to disk");
+    assert!(warnings.iter().any(|w| w.contains(&path_str) && w.contains("in-memory asset is not loaded")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -133,13 +133,12 @@ pub const LINKS: &[(&str, &str, &str)] = &[
     ("help.tutorials", "Tutorials", "https://github.com/storytold/loopcraft/tree/main/docs/manual"),
 ];
 
-/// The most bytes read from one file: more is no project, sample or SoundFont, and may not fit in memory.
 /// The most in-memory MIDI files kept in a session (e.g. from browser file picks or drops).
 const MAX_MEMORY_MIDI_FILES: usize = 16;
 /// Total byte budget across all cached in-memory MIDI files (64 MiB).
 const MAX_MEMORY_MIDI_BYTES: usize = 64 << 20;
 
-/// Files larger than this (2 GiB) are refused before reading them whole.
+/// The most bytes read from one file (2 GiB): more is no project, sample or SoundFont, and may not fit in memory.
 const MAX_FILE_BYTES: u64 = 1 << 31;
 
 /// Reads a whole file a user, an agent or a project named. Only a regular file of a size that
@@ -461,6 +460,12 @@ fn folders(p: &Value, key: &str) -> std::result::Result<Vec<std::path::PathBuf>,
 /// An error where there are `grants` and they do not give `access` to `path`.
 pub(crate) fn granted(grants: Option<&Roots>, path: impl AsRef<std::path::Path>, access: Access) -> Result<()> {
     grants.map_or(Ok(()), |grants| grants.check(path.as_ref(), access).map(drop).map_err(|e| Error::BadParam(e.to_string())))
+}
+
+pub(crate) struct FileSnapshot {
+    bank: Arc<SampleBank>,
+    memory_assets: std::collections::HashSet<String>,
+    soundfont_bytes: std::collections::HashMap<String, Arc<[u8]>>,
 }
 
 pub struct Session {
@@ -819,7 +824,9 @@ impl Session {
                 continue;
             }
             let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            let loaded = if let Err(refused) = self.may_read(path) {
+            let loaded = if self.is_memory_asset(path) {
+                Err("in-memory asset is not loaded".to_string())
+            } else if let Err(refused) = self.may_read(path) {
                 Err(refused.to_string())
             } else if plugin.kept_out.contains(path) {
                 Err(loopcraft_project::LEFT_OUT.to_string())
@@ -907,6 +914,7 @@ impl Session {
 
     /// Registers a parsed SoundFont under `name`, as [`Session::add_sample`] does audio.
     pub fn add_soundfont(&mut self, name: &str, font: SoundFont) {
+        self.soundfont_bytes.remove(name);
         Arc::make_mut(&mut self.bank).fonts.insert(name.to_string(), Arc::new(font));
     }
 
@@ -969,20 +977,35 @@ impl Session {
 
     /// Stores raw MIDI file `bytes` under `name` so `file.midiInfo`, `view.midiImport` and
     /// `file.importMidi` can read them without a filesystem path (ungranted sessions only).
-    /// Keeps at most [`MAX_MEMORY_MIDI_FILES`] files and [`MAX_MEMORY_MIDI_BYTES`] total bytes,
-    /// evicting the oldest entries.
+    /// Validates the bytes before evicting any cached entry, keeps at most
+    /// [`MAX_MEMORY_MIDI_FILES`] files and [`MAX_MEMORY_MIDI_BYTES`] total bytes, and never
+    /// evicts the file backing an open MIDI import dialog.
     pub fn add_midi_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
         if bytes.len() as u64 > midiio::MAX_FILE {
             return Err(Error::Io(format!("{name}: a MIDI file of more than {} MB is not read", midiio::MAX_FILE >> 20)));
         }
+        loopcraft_midi::read(&bytes).map_err(|e| Error::Io(format!("{name}: {e}")))?;
+        let active = self.view.midi_import.as_ref().map(|d| d.path.as_str()).filter(|p| *p != name).map(str::to_owned);
+        let protected_bytes = active.as_deref().and_then(|p| self.midi_files.get(p)).map_or(0, Vec::len);
+        if protected_bytes.saturating_add(bytes.len()) > MAX_MEMORY_MIDI_BYTES {
+            return Err(Error::Io(format!("{name}: too large to keep alongside the open MIDI import")));
+        }
         self.midi_files.remove(name);
         self.midi_order.retain(|existing| existing != name);
         let mut total: usize = self.midi_files.values().map(Vec::len).sum();
-        while self.midi_order.len() >= MAX_MEMORY_MIDI_FILES || total.saturating_add(bytes.len()) > MAX_MEMORY_MIDI_BYTES {
+        let mut kept = std::collections::VecDeque::new();
+        while self.midi_order.len().saturating_add(kept.len()) >= MAX_MEMORY_MIDI_FILES || total.saturating_add(bytes.len()) > MAX_MEMORY_MIDI_BYTES {
             let Some(oldest) = self.midi_order.pop_front() else { break };
+            if active.as_deref() == Some(oldest.as_str()) {
+                kept.push_back(oldest);
+                continue;
+            }
             if let Some(removed) = self.midi_files.remove(&oldest) {
                 total = total.saturating_sub(removed.len());
             }
+        }
+        while let Some(path) = kept.pop_back() {
+            self.midi_order.push_front(path);
         }
         self.midi_order.push_back(name.to_string());
         self.midi_files.insert(name.to_string(), bytes);
@@ -1007,9 +1030,18 @@ impl Session {
         let track_edits = self.track_edits;
         let editor = (self.editing.work.clone(), self.editing.clipboard.clone(), self.view.audio_editor.clone());
         autoedit::leaving(self, id, &Value::Null);
-        let result = f(self);
+        let mut result = f(self);
+        if result.is_ok() && !Arc::ptr_eq(&before, &self.project) {
+            result = self.may_bring_in(&before, self.project.plugins()).and(result);
+        }
+        if result.is_ok() && !self.scripts.bases.is_empty() && !Arc::ptr_eq(&before, &self.project) {
+            result = self.may_bring_in(&self.project, before.plugins().filter(|plugin| plugin.hosted.is_some())).and(result);
+        }
         if result.is_err() {
             self.unkept.clear();
+            if !Arc::ptr_eq(&before, &self.project) {
+                hosting::carry_states(&self.project, &mut before);
+            }
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
             self.pattern_ids = pattern_ids;
             (self.editing.work, self.editing.clipboard, self.view.audio_editor) = editor;
@@ -1075,17 +1107,32 @@ impl Session {
         }
     }
 
-    /// Puts back the files loaded at an earlier time, `bank` then, if the project plays one that was
-    /// forgotten since.
-    pub(crate) fn restore_files(&mut self, bank: Arc<SampleBank>) {
-        let had = |path: &String| bank.contains_key(path) || bank.fonts.contains_key(path);
+    /// Snapshots the loaded bank and in-memory asset metadata so script rollback restores them together.
+    pub(crate) fn snapshot_files(&self) -> FileSnapshot {
+        FileSnapshot { bank: self.bank.clone(), memory_assets: self.memory_assets.clone(), soundfont_bytes: self.soundfont_bytes.clone() }
+    }
+
+    /// Puts back the files loaded at an earlier time, `snapshot` then, if the project plays one that was
+    /// forgotten since, along with its in-memory asset metadata and SoundFont bytes.
+    pub(crate) fn restore_files(&mut self, snapshot: FileSnapshot) {
+        let had = |path: &String| snapshot.bank.contains_key(path) || snapshot.bank.fonts.contains_key(path);
         let lost: Vec<String> = self.project.plugins().flat_map(Plugin::files).filter(|path| had(path) && !self.has_loaded(path)).cloned().collect();
-        if lost.is_empty() {
+        if !lost.is_empty() {
+            self.bank = snapshot.bank;
+            self.memory_assets = snapshot.memory_assets;
+            self.soundfont_bytes = snapshot.soundfont_bytes;
+            for path in lost {
+                *self.sample_revisions.entry(path).or_default() += 1;
+            }
             return;
         }
-        self.bank = bank;
-        for path in lost {
-            *self.sample_revisions.entry(path).or_default() += 1;
+        for path in self.project.plugins().flat_map(Plugin::files) {
+            if snapshot.memory_assets.contains(path) {
+                self.memory_assets.insert(path.clone());
+            }
+            if let Some(bytes) = snapshot.soundfont_bytes.get(path) {
+                self.soundfont_bytes.entry(path.clone()).or_insert_with(|| bytes.clone());
+            }
         }
     }
 
