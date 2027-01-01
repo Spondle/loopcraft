@@ -322,6 +322,11 @@ impl CopiedEffect {
             self.effect.plugin.kept_out.clear();
         }
     }
+
+    /// Files referenced by the copied effect (such as a convolution reverb's impulse response).
+    pub(super) fn files(&self) -> impl Iterator<Item = &String> {
+        self.effect.plugin.files()
+    }
 }
 
 fn copy_effect(s: &mut Session, p: &Value) -> Result<Value> {

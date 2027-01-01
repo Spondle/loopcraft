@@ -755,8 +755,6 @@ pub struct Session {
     soundfont_bytes: std::collections::HashMap<String, Arc<[u8]>>,
     /// Original encoded bytes for samples loaded from memory so package export preserves them.
     sample_bytes: std::collections::HashMap<String, Arc<[u8]>>,
-    /// Monotonic counter for unique per-open package namespaces (`package/{id}/`).
-    next_package_id: u64,
     /// Performance mode: on or off, the launch quantisation, the clips' launch modes, the take.
     pub perform: perform::State,
 }
@@ -852,7 +850,6 @@ impl Session {
             memory_assets: std::collections::HashSet::new(),
             soundfont_bytes: std::collections::HashMap::new(),
             sample_bytes: std::collections::HashMap::new(),
-            next_package_id: 0,
             perform: perform::State::default(),
         };
         s.load_samples();
@@ -1088,11 +1085,54 @@ impl Session {
         self.memory_assets.contains(name)
     }
 
-    /// Allocates a unique in-memory namespace prefix for an opened package so assets from
-    /// distinct packages never collide or overwrite audio referenced by clipboard items.
-    pub(crate) fn next_package_prefix(&mut self) -> String {
-        self.next_package_id = self.next_package_id.wrapping_add(1);
-        format!("package/{}/", self.next_package_id)
+    /// Reclaims in-memory assets no longer referenced by the project, undo/redo history, active
+    /// scripts, recovery offer, effect clipboard, or MIDI import dialog.
+    pub(crate) fn reclaim_unused_memory_assets(&mut self) {
+        if self.memory_assets.is_empty() {
+            return;
+        }
+        let mut retained = std::collections::HashSet::<String>::new();
+        for path in self.project.plugins().flat_map(Plugin::files) {
+            retained.insert(path.clone());
+        }
+        for (project, ..) in &self.undo {
+            for path in project.plugins().flat_map(Plugin::files) {
+                retained.insert(path.clone());
+            }
+        }
+        for (project, ..) in &self.redo {
+            for path in project.plugins().flat_map(Plugin::files) {
+                retained.insert(path.clone());
+            }
+        }
+        for project in &self.scripts.bases {
+            for path in project.plugins().flat_map(Plugin::files) {
+                retained.insert(path.clone());
+            }
+        }
+        if let Some((_, project)) = &self.offered {
+            for path in project.plugins().flat_map(Plugin::files) {
+                retained.insert(path.clone());
+            }
+        }
+        if let Some(copied) = &self.effect_clip {
+            for path in copied.files() {
+                retained.insert(path.clone());
+            }
+        }
+        if let Some(dialog) = &self.view.midi_import
+            && !dialog.options.soundfont.is_empty()
+        {
+            retained.insert(dialog.options.soundfont.clone());
+        }
+        let unused: Vec<String> = self.memory_assets.iter().filter(|path| !retained.contains(*path)).cloned().collect();
+        if unused.is_empty() {
+            return;
+        }
+        self.forget_files(&unused);
+        for path in &unused {
+            self.sample_revisions.remove(path);
+        }
     }
 
     /// Registers a parsed SoundFont together with its raw bytes so package export preserves it.
@@ -1537,6 +1577,7 @@ impl Session {
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
         let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
         warnings.extend(self.load_impulses(&reverbs));
+        self.reclaim_unused_memory_assets();
         Ok(warnings)
     }
 
