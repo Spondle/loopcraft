@@ -1208,18 +1208,18 @@ fn byte_based_project_audio_soundfont_and_state_round_trip() {
     // Sample bytes decode WAV cue markers and stay in memory for `file.importSample`.
     let buf = loopcraft_dsp::AudioBuffer { sample_rate: 44100, channels: vec![[0.0, 0.25, -0.25, 0.0].repeat(100)] };
     let wav = loopcraft_audiofile::mark_wav(loopcraft_audiofile::encode_wav(&buf, loopcraft_audiofile::WavFormat::Pcm16), &[0, 200]).unwrap();
-    reopened.load_sample_bytes("mem/loop.wav", wav).unwrap();
-    assert_eq!(reopened.bank.markers.get("mem/loop.wav").map(|m| &m[..]), Some(&[0usize, 200][..]));
-    let rev = reopened.sample_revision("mem/loop.wav");
+    let sample_key = reopened.load_sample_bytes("mem/loop.wav", wav).unwrap();
+    assert_eq!(reopened.bank.markers.get(&sample_key).map(|m| &m[..]), Some(&[0usize, 200][..]));
+    let rev = reopened.sample_revision(&sample_key);
     assert!(rev > 0);
-    let imported = run(&mut reopened, "file.importSample", json!({"path": "mem/loop.wav"}));
+    let imported = run(&mut reopened, "file.importSample", json!({"path": sample_key}));
     assert!(imported["warnings"].as_array().unwrap().is_empty(), "{imported}");
     assert!(reopened.load_sample_bytes("mem/bad.wav", b"not audio".to_vec()).is_err());
 
     // SoundFont bytes parse and register without touching disk.
     let sf2 = sf2_fixture::tiny();
-    reopened.load_soundfont_bytes("mem/tiny.sf2", &sf2).unwrap();
-    assert!(reopened.soundfont("mem/tiny.sf2").is_some());
+    let sf_key = reopened.load_soundfont_bytes("mem/tiny.sf2", &sf2).unwrap();
+    assert!(reopened.soundfont(&sf_key).is_some());
     assert!(reopened.load_soundfont_bytes("mem/bad.sf2", b"not sf2").is_err());
 
     // Channel and mixer state bytes round-trip with undo support; invalid input leaves project unchanged.
@@ -1322,52 +1322,52 @@ fn load_channel_state_bytes_reconciles_automation_editor_indices() {
 fn add_soundfont_clears_stale_soundfont_bytes() {
     let mut s = Session::default();
     let sf2 = sf2_fixture::tiny();
-    s.load_soundfont_bytes("mem/font.sf2", &sf2).unwrap();
-    assert!(s.soundfont_bytes("mem/font.sf2").is_some());
+    let key = s.load_soundfont_bytes("mem/font.sf2", &sf2).unwrap();
+    assert!(s.soundfont_bytes(&key).is_some());
     let replacement = loopcraft_audiofile::parse_sf2(&sf2).unwrap();
-    s.add_soundfont("mem/font.sf2", replacement);
-    assert!(s.soundfont("mem/font.sf2").is_some());
-    assert!(s.soundfont_bytes("mem/font.sf2").is_none());
+    s.add_soundfont(&key, replacement);
+    assert!(s.soundfont(&key).is_some());
+    assert!(s.soundfont_bytes(&key).is_none());
 }
 
 #[test]
 fn restore_files_restores_memory_assets_and_soundfont_bytes() {
     let mut s = Session::default();
     let sf2 = sf2_fixture::tiny();
-    s.load_soundfont_bytes("mem/font.sf2", &sf2).unwrap();
+    let key = s.load_soundfont_bytes("mem/font.sf2", &sf2).unwrap();
     run(&mut s, "channel.add", json!({"kind": "sound-font", "name": "Font"}));
-    Arc::make_mut(&mut s.project).channels[s.channel].plugin.sample = "mem/font.sf2".into();
+    Arc::make_mut(&mut s.project).channels[s.channel].plugin.sample = key.clone();
     let snap = s.snapshot_files();
-    s.forget_files(&["mem/font.sf2".into()]);
-    assert!(!s.is_memory_asset("mem/font.sf2"));
-    assert!(s.soundfont_bytes("mem/font.sf2").is_none());
-    assert!(s.soundfont("mem/font.sf2").is_none());
+    s.forget_files(std::slice::from_ref(&key));
+    assert!(!s.is_memory_asset(&key));
+    assert!(s.soundfont_bytes(&key).is_none());
+    assert!(s.soundfont(&key).is_none());
     s.restore_files(snap);
-    assert!(s.is_memory_asset("mem/font.sf2"));
-    assert_eq!(s.soundfont_bytes("mem/font.sf2").map(|b| &b[..]), Some(sf2.as_slice()));
-    assert!(s.soundfont("mem/font.sf2").is_some());
+    assert!(s.is_memory_asset(&key));
+    assert_eq!(s.soundfont_bytes(&key).map(|b| &b[..]), Some(sf2.as_slice()));
+    assert!(s.soundfont(&key).is_some());
 }
 
 #[test]
 fn restore_files_restores_replaced_soundfont_and_bytes_together() {
     let mut s = Session::default();
     let sf2 = sf2_fixture::tiny();
-    s.load_soundfont_bytes("mem/font.sf2", &sf2).unwrap();
+    let key = s.load_soundfont_bytes("mem/font.sf2", &sf2).unwrap();
     run(&mut s, "channel.add", json!({"kind": "sound-font", "name": "Font"}));
-    Arc::make_mut(&mut s.project).channels[s.channel].plugin.sample = "mem/font.sf2".into();
-    let orig_font = s.soundfont("mem/font.sf2").unwrap().clone();
+    Arc::make_mut(&mut s.project).channels[s.channel].plugin.sample = key.clone();
+    let orig_font = s.soundfont(&key).unwrap().clone();
     let snap = s.snapshot_files();
 
     // Replacing the same key with another parsed SoundFont must roll back bank and bytes together.
-    s.forget_files(&["mem/font.sf2".into()]);
-    s.add_soundfont("mem/font.sf2", loopcraft_audiofile::parse_sf2(&sf2).unwrap());
-    assert!(!Arc::ptr_eq(s.soundfont("mem/font.sf2").unwrap(), &orig_font));
-    assert!(s.soundfont_bytes("mem/font.sf2").is_none());
+    s.forget_files(std::slice::from_ref(&key));
+    s.add_soundfont(&key, loopcraft_audiofile::parse_sf2(&sf2).unwrap());
+    assert!(!Arc::ptr_eq(s.soundfont(&key).unwrap(), &orig_font));
+    assert!(s.soundfont_bytes(&key).is_none());
 
     s.restore_files(snap);
-    assert!(Arc::ptr_eq(s.soundfont("mem/font.sf2").unwrap(), &orig_font));
-    assert_eq!(s.soundfont_bytes("mem/font.sf2").map(|b| &b[..]), Some(sf2.as_slice()));
-    assert!(s.is_memory_asset("mem/font.sf2"));
+    assert!(Arc::ptr_eq(s.soundfont(&key).unwrap(), &orig_font));
+    assert_eq!(s.soundfont_bytes(&key).map(|b| &b[..]), Some(sf2.as_slice()));
+    assert!(s.is_memory_asset(&key));
 }
 
 #[test]
@@ -1434,6 +1434,77 @@ fn load_files_skips_disk_for_unloaded_memory_asset() {
     s.mark_memory_asset(&path_str);
     let warnings = s.load_samples();
     assert!(s.sample(&path_str).is_none(), "memory asset must never fall back to disk");
-    assert!(warnings.iter().any(|w| w.contains(&path_str) && w.contains("in-memory asset is not loaded")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains(&path_str) && w.contains(UNLOADED_MEMORY_ASSET)), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sha256_streaming_and_memory_asset_key_length_cap() {
+    assert_eq!(sha256_hex16(b""), "e3b0c44298fc1c149afbf4c8996fb924");
+    assert_eq!(sha256_hex16(b"abc"), "ba7816bf8f01cfea414140de5dae2223");
+    assert_eq!(sha256_hex16(&[b'a'; 56]), "b35439a4ac6f0948b6d6f9e3c6af0f5f");
+    assert_eq!(sha256_hex16(&[b'a'; 64]), "ffe054fe7ae0cb6dc65c3af9b61d5209");
+
+    let long_a = format!("samples/{}.wav", "a".repeat(4050));
+    let long_b = format!("samples/{}.wav", "b".repeat(4050));
+    let key_a = memory_asset_key("package", &long_a, b"data");
+    let key_b = memory_asset_key("package", &long_b, b"data");
+    assert!(key_a.len() <= loopcraft_project::MAX_PATH, "len={}", key_a.len());
+    assert!(key_b.len() <= loopcraft_project::MAX_PATH, "len={}", key_b.len());
+    assert!(key_a.ends_with(".wav") && key_b.ends_with(".wav"));
+    assert_ne!(key_a, key_b);
+}
+
+#[test]
+fn distinct_byte_imports_keep_own_audio_and_plain_saves_warn() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-mem-save-warn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let wav_a = loopcraft_audiofile::encode_wav(
+        &loopcraft_dsp::AudioBuffer { sample_rate: 44100, channels: vec![vec![0.25; 128]] },
+        loopcraft_audiofile::WavFormat::Pcm16,
+    );
+    let wav_b = loopcraft_audiofile::encode_wav(
+        &loopcraft_dsp::AudioBuffer { sample_rate: 44100, channels: vec![vec![-0.25; 256]] },
+        loopcraft_audiofile::WavFormat::Pcm16,
+    );
+
+    let mut s = Session::default();
+    let key_a = s.load_sample_bytes("loop.wav", wav_a.clone()).unwrap();
+    run(&mut s, "file.importSample", json!({"path": key_a}));
+    let ch_a = s.channel;
+    let key_b = s.load_sample_bytes("loop.wav", wav_b).unwrap();
+    run(&mut s, "file.importSample", json!({"path": key_b}));
+    let ch_b = s.channel;
+    assert_ne!(key_a, key_b);
+    assert_eq!(s.sample(&key_a).unwrap().frames(), 128);
+    assert_eq!(s.sample(&key_b).unwrap().frames(), 256);
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.channels[ch_a].plugin.sample, key_a);
+    assert_eq!(s.sample(&key_a).unwrap().frames(), 128);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.project.channels[ch_b].plugin.sample, key_b);
+    assert_eq!(s.sample(&key_b).unwrap().frames(), 256);
+
+    // Re-loading identical bytes keeps pending audio-editor edits intact.
+    run(&mut s, "audio.edit", json!({"channel": ch_a}));
+    run(&mut s, "audio.op", json!({"op": "reverse"}));
+    assert!(s.editor_pending());
+    let key_a_again = s.load_sample_bytes("loop.wav", wav_a).unwrap();
+    assert_eq!(key_a_again, key_a);
+    assert!(s.editor_pending(), "identical re-import must preserve pending edits");
+
+    // Plain JSON save and file.save warn that byte-only assets require a package.
+    let (_, json_warnings) = s.project_json_bytes().unwrap();
+    assert!(json_warnings.iter().any(|w| w.contains(&key_a) && w.contains("zipped loop package")), "{json_warnings:?}");
+    let saved = run(&mut s, "file.save", json!({"path": dir.join("song.loopproj").to_str().unwrap()}));
+    let save_warnings: Vec<&str> = saved["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(save_warnings.iter().any(|w| w.contains(&key_a) && w.contains("zipped loop package")), "{save_warnings:?}");
+    let saved_as = run(&mut s, "file.saveAs", json!({"path": dir.join("song2.loopproj").to_str().unwrap()}));
+    let save_as_warnings: Vec<&str> = saved_as["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(save_as_warnings.iter().any(|w| w.contains(&key_a) && w.contains("zipped loop package")), "{save_as_warnings:?}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

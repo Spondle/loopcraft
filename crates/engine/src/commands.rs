@@ -600,7 +600,8 @@ impl Session {
     pub fn project_json_bytes(&self) -> Result<(Vec<u8>, Vec<String>)> {
         let mut project = (*self.project).clone();
         let (_, too_large) = self.with_renderer(|r| r.hosts()).store_or_name(&mut project);
-        let warnings = crate::hosting::too_large_warnings(&project, &too_large, "file");
+        let mut warnings = crate::hosting::too_large_warnings(&project, &too_large, "file");
+        warnings.extend(self.memory_asset_save_warnings(&project));
         let bytes = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
         Ok((bytes, warnings))
     }
@@ -661,7 +662,7 @@ fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
     s.clear_autosave();
     prefs::remember(s, &path);
     out["path"] = json!(path);
-    out
+    crate::with_warnings(out, s.memory_asset_save_warnings(&s.project))
 }
 
 fn file_import_sample(s: &mut Session, p: &Value) -> Result<Value> {

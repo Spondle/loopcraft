@@ -133,6 +133,158 @@ pub const LINKS: &[(&str, &str, &str)] = &[
     ("help.tutorials", "Tutorials", "https://github.com/storytold/loopcraft/tree/main/docs/manual"),
 ];
 
+/// Error message reported when an asset marked as in-memory is absent from the session bank.
+pub(crate) const UNLOADED_MEMORY_ASSET: &str = "in-memory asset is not loaded";
+
+/// Builds a deterministic content-addressed asset key (`{namespace}/{32-hex-sha256}/{name}`),
+/// bounded to [`loopcraft_project::MAX_PATH`] bytes while preserving the extension and uniqueness.
+pub fn memory_asset_key(namespace: &str, name: &str, bytes: &[u8]) -> String {
+    let digest = sha256_hex16(bytes);
+    format_memory_asset_key(namespace, &digest, name)
+}
+
+/// Formats a content-addressed asset key using a precomputed 32-hex-char digest.
+pub(crate) fn format_memory_asset_key(namespace: &str, digest_hex: &str, name: &str) -> String {
+    let full = format!("{namespace}/{digest_hex}/{name}");
+    if full.len() <= loopcraft_project::MAX_PATH {
+        return full;
+    }
+    let prefix = format!("{namespace}/{digest_hex}/");
+    let name_hash = sha256_hex16(name.as_bytes());
+    let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).filter(|e| e.len() <= 30).map(|e| format!(".{e}")).unwrap_or_default();
+    let suffix = format!("_{}{ext}", &name_hash[..16]);
+    let room = loopcraft_project::MAX_PATH.saturating_sub(prefix.len() + suffix.len());
+    let stem = name.strip_suffix(&ext).unwrap_or(name);
+    let mut cut = stem.len().min(room);
+    while cut > 0 && !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{prefix}{}{suffix}", &stem[..cut])
+}
+
+/// Returns the first 16 bytes (32 lowercase hex chars) of the SHA-256 digest for `bytes`.
+pub(crate) fn sha256_hex16(bytes: &[u8]) -> String {
+    let h = sha256_words(bytes);
+    format!("{:08x}{:08x}{:08x}{:08x}", h[0], h[1], h[2], h[3])
+}
+
+/// Computes the FIPS 180-4 SHA-256 digest words for `bytes` without allocating.
+fn sha256_words(bytes: &[u8]) -> [u32; 8] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
+    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for (dst, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (word, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *word = word.wrapping_add(delta);
+        }
+    };
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut h, block);
+    }
+    let mut last = [0u8; 128];
+    last[..tail.len()].copy_from_slice(tail);
+    last[tail.len()] = 0x80;
+    let total_len = if tail.len() < 56 { 64 } else { 128 };
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    last[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
+    let (end_blocks, _) = last[..total_len].as_chunks::<64>();
+    for block in end_blocks {
+        compress(&mut h, block);
+    }
+    h
+}
+
 /// The most in-memory MIDI files kept in a session (e.g. from browser file picks or drops).
 const MAX_MEMORY_MIDI_FILES: usize = 16;
 /// Total byte budget across all cached in-memory MIDI files (64 MiB).
@@ -825,7 +977,7 @@ impl Session {
             }
             let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
             let loaded = if self.is_memory_asset(path) {
-                Err("in-memory asset is not loaded".to_string())
+                Err(UNLOADED_MEMORY_ASSET.to_string())
             } else if let Err(refused) = self.may_read(path) {
                 Err(refused.to_string())
             } else if plugin.kept_out.contains(path) {
@@ -949,30 +1101,49 @@ impl Session {
         self.sync();
     }
 
-    /// Decodes audio from `bytes` (preserving WAV cue markers) and registers it under `name`.
-    pub fn load_sample_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
+    /// Warnings for assets loaded only in memory that a plain `.loopproj` save cannot restore.
+    pub(crate) fn memory_asset_save_warnings(&self, project: &Project) -> Vec<String> {
+        let paths: std::collections::BTreeSet<&str> =
+            project.plugins().flat_map(Plugin::files).map(String::as_str).filter(|path| self.is_memory_asset(path)).collect();
+        paths.into_iter().map(|path| format!("{path}: loaded from memory, not a file on disk — export a zipped loop package to keep this asset")).collect()
+    }
+
+    /// Decodes audio from `bytes` (preserving WAV cue markers) under a content-addressed key
+    /// derived from `name` and `bytes`. Re-importing identical bytes reuses the existing loaded
+    /// asset so pending audio-editor edits and undo history stay intact.
+    pub fn load_sample_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<String> {
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(Error::Io(format!("{name}: the file is too large to load")));
+        }
+        let key = memory_asset_key("memory", name, &bytes);
+        if self.bank.contains_key(&key) {
+            self.mark_memory_asset(&key);
+            return Ok(key);
         }
         let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         let markers = loopcraft_audiofile::wav_markers(&bytes);
         let buf = loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| Error::Io(format!("{name}: {e}")))?;
-        audioedit::forget_files(self, &[name.to_string()]);
-        self.add_marked_sample(name, buf, markers);
-        self.mark_memory_asset(name);
+        self.add_marked_sample(&key, buf, markers);
+        self.mark_memory_asset(&key);
         self.sync();
-        Ok(())
+        Ok(key)
     }
 
-    /// Parses a SoundFont from `bytes` and registers it under `name`.
-    pub fn load_soundfont_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+    /// Parses a SoundFont from `bytes` and registers it under a content-addressed key derived
+    /// from `name` and `bytes`.
+    pub fn load_soundfont_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<String> {
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(Error::Io(format!("{name}: the file is too large to load")));
         }
+        let key = memory_asset_key("memory", name, bytes);
+        if self.bank.fonts.contains_key(&key) && self.soundfont_bytes.contains_key(&key) {
+            self.mark_memory_asset(&key);
+            return Ok(key);
+        }
         let parsed = loopcraft_audiofile::parse_sf2(bytes).map_err(|e| Error::Io(format!("{name}: {e}")))?;
-        self.add_soundfont_bytes(name, parsed, Arc::from(bytes));
+        self.add_soundfont_bytes(&key, parsed, Arc::from(bytes));
         self.sync();
-        Ok(())
+        Ok(key)
     }
 
     /// Stores raw MIDI file `bytes` under `name` so `file.midiInfo`, `view.midiImport` and
@@ -1112,11 +1283,14 @@ impl Session {
         FileSnapshot { bank: self.bank.clone(), memory_assets: self.memory_assets.clone(), soundfont_bytes: self.soundfont_bytes.clone() }
     }
 
-    /// Puts back the files loaded at an earlier time, `snapshot` then, if the project plays one that was
-    /// forgotten or replaced since, along with its in-memory asset metadata and SoundFont bytes.
+    /// Puts back the files loaded at an earlier time, `snapshot` then, if the project or its
+    /// undo/redo history plays one that was forgotten or replaced since, along with its in-memory
+    /// asset metadata and SoundFont bytes.
     pub(crate) fn restore_files(&mut self, snapshot: FileSnapshot) {
         let mut changed = Vec::new();
-        for path in self.project.plugins().flat_map(Plugin::files) {
+        let all_projects =
+            std::iter::once(&self.project).chain(self.undo.iter().map(|(project, ..)| project)).chain(self.redo.iter().map(|(project, ..)| project));
+        for path in all_projects.flat_map(|project| project.plugins().flat_map(Plugin::files)) {
             let audio_differs = snapshot.bank.get(path).is_some_and(|was| self.bank.get(path).is_none_or(|now| !Arc::ptr_eq(was, now)));
             let font_differs = snapshot.bank.fonts.get(path).is_some_and(|was| self.bank.fonts.get(path).is_none_or(|now| !Arc::ptr_eq(was, now)));
             if audio_differs || font_differs {
@@ -1132,7 +1306,9 @@ impl Session {
             }
             return;
         }
-        for path in self.project.plugins().flat_map(Plugin::files) {
+        let all_projects =
+            std::iter::once(&self.project).chain(self.undo.iter().map(|(project, ..)| project)).chain(self.redo.iter().map(|(project, ..)| project));
+        for path in all_projects.flat_map(|project| project.plugins().flat_map(Plugin::files)) {
             if snapshot.memory_assets.contains(path) {
                 self.memory_assets.insert(path.clone());
             }
