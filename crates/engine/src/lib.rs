@@ -1113,15 +1113,21 @@ impl Session {
     }
 
     /// Puts back the files loaded at an earlier time, `snapshot` then, if the project plays one that was
-    /// forgotten since, along with its in-memory asset metadata and SoundFont bytes.
+    /// forgotten or replaced since, along with its in-memory asset metadata and SoundFont bytes.
     pub(crate) fn restore_files(&mut self, snapshot: FileSnapshot) {
-        let had = |path: &String| snapshot.bank.contains_key(path) || snapshot.bank.fonts.contains_key(path);
-        let lost: Vec<String> = self.project.plugins().flat_map(Plugin::files).filter(|path| had(path) && !self.has_loaded(path)).cloned().collect();
-        if !lost.is_empty() {
+        let mut changed = Vec::new();
+        for path in self.project.plugins().flat_map(Plugin::files) {
+            let audio_differs = snapshot.bank.get(path).is_some_and(|was| self.bank.get(path).is_none_or(|now| !Arc::ptr_eq(was, now)));
+            let font_differs = snapshot.bank.fonts.get(path).is_some_and(|was| self.bank.fonts.get(path).is_none_or(|now| !Arc::ptr_eq(was, now)));
+            if audio_differs || font_differs {
+                changed.push(path.clone());
+            }
+        }
+        if !changed.is_empty() {
             self.bank = snapshot.bank;
             self.memory_assets = snapshot.memory_assets;
             self.soundfont_bytes = snapshot.soundfont_bytes;
-            for path in lost {
+            for path in changed {
                 *self.sample_revisions.entry(path).or_default() += 1;
             }
             return;

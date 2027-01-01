@@ -1349,6 +1349,28 @@ fn restore_files_restores_memory_assets_and_soundfont_bytes() {
 }
 
 #[test]
+fn restore_files_restores_replaced_soundfont_and_bytes_together() {
+    let mut s = Session::default();
+    let sf2 = sf2_fixture::tiny();
+    s.load_soundfont_bytes("mem/font.sf2", &sf2).unwrap();
+    run(&mut s, "channel.add", json!({"kind": "sound-font", "name": "Font"}));
+    Arc::make_mut(&mut s.project).channels[s.channel].plugin.sample = "mem/font.sf2".into();
+    let orig_font = s.soundfont("mem/font.sf2").unwrap().clone();
+    let snap = s.snapshot_files();
+
+    // Replacing the same key with another parsed SoundFont must roll back bank and bytes together.
+    s.forget_files(&["mem/font.sf2".into()]);
+    s.add_soundfont("mem/font.sf2", loopcraft_audiofile::parse_sf2(&sf2).unwrap());
+    assert!(!Arc::ptr_eq(s.soundfont("mem/font.sf2").unwrap(), &orig_font));
+    assert!(s.soundfont_bytes("mem/font.sf2").is_none());
+
+    s.restore_files(snap);
+    assert!(Arc::ptr_eq(s.soundfont("mem/font.sf2").unwrap(), &orig_font));
+    assert_eq!(s.soundfont_bytes("mem/font.sf2").map(|b| &b[..]), Some(sf2.as_slice()));
+    assert!(s.is_memory_asset("mem/font.sf2"));
+}
+
+#[test]
 fn run_undoable_enforces_may_bring_in_grants_and_rolls_back() {
     let grants = craft_mcp::roots::Roots::new(&[], &[]).unwrap();
     let mut s = Session::held(grants);
