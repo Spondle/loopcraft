@@ -521,13 +521,26 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
             warnings.push(format!("{refused} (left out of the package)"));
             continue;
         }
-        // The file as it is on disk. A sample that only lives in memory (the web app), or whose
-        // file has gone since it was loaded, or may not be read, is written as it was loaded.
-        let from_disk = s.may_read(sample.as_str()).map_err(|e| e.to_string()).and_then(|()| crate::read_file(sample.as_str()).map_err(|e| e.to_string()));
-        let bytes = from_disk.or_else(|unread| {
-            file += ".wav";
-            loaded_wav(s, sample).unwrap_or(Err(unread))
-        });
+        // An asset loaded from memory uses its in-memory bytes instead of resolving against disk.
+        // A disk sample whose file has gone since it was loaded, or may not be read, falls back too.
+        let mut from_memory = |unread: String| {
+            if let Some(bytes) = s.soundfont_bytes(sample) {
+                Ok(bytes.to_vec())
+            } else {
+                if !file.to_ascii_lowercase().ends_with(".wav") {
+                    file += ".wav";
+                }
+                loaded_wav(s, sample).unwrap_or(Err(unread))
+            }
+        };
+        let bytes = if s.is_memory_asset(sample) {
+            from_memory("in-memory asset is no longer loaded".into())
+        } else {
+            s.may_read(sample.as_str())
+                .map_err(|e| e.to_string())
+                .and_then(|()| crate::read_file(sample.as_str()).map_err(|e| e.to_string()))
+                .or_else(from_memory)
+        };
         let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(e) => {

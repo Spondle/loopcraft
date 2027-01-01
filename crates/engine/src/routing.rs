@@ -752,7 +752,7 @@ impl Session {
             Some(i) => json!({"insert": i}),
             None => json!({}),
         };
-        self.run_undoable("Load mixer track state…", |s| apply_state_bytes(s, &params, name, bytes))
+        self.run_undoable("mixer.loadState", "Load mixer track state…", |s| apply_state_bytes(s, &params, name, bytes))
     }
 }
 

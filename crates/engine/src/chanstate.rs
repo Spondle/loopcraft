@@ -114,7 +114,7 @@ impl Session {
             Some(c) => json!({"channel": c}),
             None => json!({}),
         };
-        self.run_undoable("Load channel state…", |s| apply_state_bytes(s, &params, name, bytes))
+        self.run_undoable("channel.loadState", "Load channel state…", |s| apply_state_bytes(s, &params, name, bytes))
     }
 }
 

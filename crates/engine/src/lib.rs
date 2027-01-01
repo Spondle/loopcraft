@@ -136,6 +136,8 @@ pub const LINKS: &[(&str, &str, &str)] = &[
 /// The most bytes read from one file: more is no project, sample or SoundFont, and may not fit in memory.
 /// The most in-memory MIDI files kept in a session (e.g. from browser file picks or drops).
 const MAX_MEMORY_MIDI_FILES: usize = 16;
+/// Total byte budget across all cached in-memory MIDI files (64 MiB).
+const MAX_MEMORY_MIDI_BYTES: usize = 64 << 20;
 
 /// Files larger than this (2 GiB) are refused before reading them whole.
 const MAX_FILE_BYTES: u64 = 1 << 31;
@@ -589,6 +591,10 @@ pub struct Session {
     /// In-memory MIDI files loaded from bytes (e.g. browser file picks or drops), capped to bound memory.
     midi_files: std::collections::BTreeMap<String, Vec<u8>>,
     midi_order: std::collections::VecDeque<String>,
+    /// Asset keys loaded from in-memory bytes so package export never resolves them against disk.
+    memory_assets: std::collections::HashSet<String>,
+    /// Original bytes for SoundFonts loaded from memory so package export preserves them.
+    soundfont_bytes: std::collections::HashMap<String, Arc<[u8]>>,
     /// Performance mode: on or off, the launch quantisation, the clips' launch modes, the take.
     pub perform: perform::State,
 }
@@ -681,6 +687,8 @@ impl Session {
             editing: audiochain::Editing::default(),
             midi_files: std::collections::BTreeMap::new(),
             midi_order: std::collections::VecDeque::new(),
+            memory_assets: std::collections::HashSet::new(),
+            soundfont_bytes: std::collections::HashMap::new(),
             perform: perform::State::default(),
         };
         s.load_samples();
@@ -902,6 +910,37 @@ impl Session {
         Arc::make_mut(&mut self.bank).fonts.insert(name.to_string(), Arc::new(font));
     }
 
+    /// Marks `name` as an asset loaded from in-memory bytes rather than a filesystem path.
+    pub(crate) fn mark_memory_asset(&mut self, name: &str) {
+        self.memory_assets.insert(name.to_string());
+    }
+
+    /// Whether `name` was loaded from in-memory bytes rather than a filesystem path.
+    pub(crate) fn is_memory_asset(&self, name: &str) -> bool {
+        self.memory_assets.contains(name)
+    }
+
+    /// Registers a parsed SoundFont together with its raw bytes so package export preserves it.
+    pub(crate) fn add_soundfont_bytes(&mut self, name: &str, font: SoundFont, bytes: Arc<[u8]>) {
+        self.add_soundfont(name, font);
+        self.soundfont_bytes.insert(name.to_string(), bytes);
+        self.mark_memory_asset(name);
+    }
+
+    /// Raw bytes retained for an in-memory SoundFont loaded under `name`.
+    pub(crate) fn soundfont_bytes(&self, name: &str) -> Option<&Arc<[u8]>> {
+        self.soundfont_bytes.get(name)
+    }
+
+    /// Advances all change-tracking revisions after a direct project replacement without marking
+    /// the newly opened project dirty.
+    pub(crate) fn finish_project_open(&mut self) {
+        self.revision += 1;
+        self.rack_revision = self.revision;
+        self.mixer_revision = self.revision;
+        self.sync();
+    }
+
     /// Decodes audio from `bytes` (preserving WAV cue markers) and registers it under `name`.
     pub fn load_sample_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
         if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -912,6 +951,7 @@ impl Session {
         let buf = loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| Error::Io(format!("{name}: {e}")))?;
         audioedit::forget_files(self, &[name.to_string()]);
         self.add_marked_sample(name, buf, markers);
+        self.mark_memory_asset(name);
         self.sync();
         Ok(())
     }
@@ -922,24 +962,27 @@ impl Session {
             return Err(Error::Io(format!("{name}: the file is too large to load")));
         }
         let parsed = loopcraft_audiofile::parse_sf2(bytes).map_err(|e| Error::Io(format!("{name}: {e}")))?;
-        self.add_soundfont(name, parsed);
+        self.add_soundfont_bytes(name, parsed, Arc::from(bytes));
         self.sync();
         Ok(())
     }
 
     /// Stores raw MIDI file `bytes` under `name` so `file.midiInfo`, `view.midiImport` and
     /// `file.importMidi` can read them without a filesystem path (ungranted sessions only).
-    /// Keeps at most [`MAX_MEMORY_MIDI_FILES`] files, evicting the oldest entry.
+    /// Keeps at most [`MAX_MEMORY_MIDI_FILES`] files and [`MAX_MEMORY_MIDI_BYTES`] total bytes,
+    /// evicting the oldest entries.
     pub fn add_midi_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
         if bytes.len() as u64 > midiio::MAX_FILE {
             return Err(Error::Io(format!("{name}: a MIDI file of more than {} MB is not read", midiio::MAX_FILE >> 20)));
         }
-        if let Some(at) = self.midi_order.iter().position(|existing| existing == name) {
-            self.midi_order.remove(at);
-        } else if self.midi_order.len() >= MAX_MEMORY_MIDI_FILES
-            && let Some(oldest) = self.midi_order.pop_front()
-        {
-            self.midi_files.remove(&oldest);
+        self.midi_files.remove(name);
+        self.midi_order.retain(|existing| existing != name);
+        let mut total: usize = self.midi_files.values().map(Vec::len).sum();
+        while self.midi_order.len() >= MAX_MEMORY_MIDI_FILES || total.saturating_add(bytes.len()) > MAX_MEMORY_MIDI_BYTES {
+            let Some(oldest) = self.midi_order.pop_front() else { break };
+            if let Some(removed) = self.midi_files.remove(&oldest) {
+                total = total.saturating_sub(removed.len());
+            }
         }
         self.midi_order.push_back(name.to_string());
         self.midi_files.insert(name.to_string(), bytes);
@@ -957,12 +1000,13 @@ impl Session {
     }
 
     /// Runs an undoable project edit outside command dispatch (used by byte-based state loaders).
-    pub(crate) fn run_undoable(&mut self, label: &'static str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+    pub(crate) fn run_undoable(&mut self, id: &'static str, label: &'static str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
         let track_edits = self.track_edits;
         let editor = (self.editing.work.clone(), self.editing.clipboard.clone(), self.view.audio_editor.clone());
+        autoedit::leaving(self, id, &Value::Null);
         let result = f(self);
         if result.is_err() {
             self.unkept.clear();
@@ -971,10 +1015,11 @@ impl Session {
             (self.editing.work, self.editing.clipboard, self.view.audio_editor) = editor;
             return result;
         }
+        let (_, failed) = autoedit::follow(self, id, &Value::Null, &before);
         if !Arc::ptr_eq(&before, &self.project) {
             prune(&mut self.project);
             midiio::follow_channel(self);
-            self.renumbered(&before, "");
+            self.renumbered(&before, id);
             pianoroll::follow(self);
         }
         if !Arc::ptr_eq(&before, &self.project) && same_project(&before, &self.project) && self.view.arrange.armed == armed && self.pattern_ids == pattern_ids {
@@ -1001,8 +1046,8 @@ impl Session {
             self.dirty = true;
         }
         self.sync();
-        let unkept = std::mem::take(&mut self.unkept);
-        result.map(|value| with_warnings(value, unkept))
+        let warnings: Vec<String> = failed.into_iter().chain(std::mem::take(&mut self.unkept)).collect();
+        result.map(|value| with_warnings(value, warnings))
     }
 
     /// Drops what the bank holds of each file in `paths`, so the next load reads it again, and the
@@ -1011,6 +1056,10 @@ impl Session {
     /// from, what was read then.
     pub(crate) fn forget_files(&mut self, paths: &[String]) {
         audioedit::forget_files(self, paths);
+        for path in paths {
+            self.memory_assets.remove(path);
+            self.soundfont_bytes.remove(path);
+        }
         if !paths.iter().any(|path| self.has_loaded(path)) {
             return;
         }

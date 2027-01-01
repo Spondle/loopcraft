@@ -1184,14 +1184,17 @@ fn byte_based_project_audio_soundfont_and_state_round_trip() {
     run(&mut s, "channel.set", json!({"volume": 0.45, "pan": -0.25}));
     run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "reverb"}));
 
-    // Project JSON bytes round-trip and leave `path` and `dirty` cleared.
-    let project_bytes = s.project_json_bytes().unwrap();
+    // Project JSON bytes round-trip and leave `path` and `dirty` cleared while advancing revisions.
+    let (project_bytes, save_warnings) = s.project_json_bytes().unwrap();
+    assert!(save_warnings.is_empty(), "{save_warnings:?}");
     let mut reopened = Session { path: Some("old.loopproj".into()), ..Session::default() };
     run(&mut reopened, "transport.tempo", json!({"bpm": 90}));
+    let before_revs = (reopened.revision, reopened.rack_revision, reopened.mixer_revision);
     let warnings = reopened.open_project_bytes("song.loopproj", &project_bytes).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(reopened.project.tempo, 132.0);
     assert!(reopened.path.is_none() && !reopened.dirty && !reopened.can_undo());
+    assert!(reopened.revision > before_revs.0 && reopened.rack_revision > before_revs.1 && reopened.mixer_revision > before_revs.2);
 
     // Newer project version opens untitled with a warning; damaged JSON leaves the project untouched.
     let mut newer: Value = serde_json::from_slice(&project_bytes).unwrap();
@@ -1273,4 +1276,39 @@ fn in_memory_midi_bytes_round_trip_evict_and_respect_grants() {
     }
     assert!(target.midi_bytes("mem/0.mid").is_none());
     assert!(target.midi_bytes(&format!("mem/{MAX_MEMORY_MIDI_FILES}.mid")).is_some());
+
+    // Total byte budget evicts older entries even when count is below MAX_MEMORY_MIDI_FILES.
+    let big = vec![0u8; 40 << 20];
+    target.add_midi_bytes("mem/big1.mid", big.clone()).unwrap();
+    target.add_midi_bytes("mem/big2.mid", big).unwrap();
+    assert!(target.midi_bytes("mem/big1.mid").is_none());
+    assert!(target.midi_bytes("mem/big2.mid").is_some());
+}
+
+#[test]
+fn load_channel_state_bytes_reconciles_automation_editor_indices() {
+    let mut s = Session::default();
+    run(&mut s, "channel.add", json!({"kind": "pluck", "name": "A"}));
+    let ch_a = s.channel;
+    let id_a = s.project.channels[ch_a].id;
+    run(&mut s, "channel.add", json!({"kind": "pluck", "name": "B"}));
+    let id_b = s.project.channels[s.channel].id;
+    run(&mut s, "channel.add", json!({"kind": "pluck", "name": "C"}));
+    let id_c = s.project.channels[s.channel].id;
+    run(&mut s, "automation.add", json!({"target": {"type": "channel-param", "channel": id_a, "param": 0}}));
+    run(&mut s, "automation.add", json!({"target": {"type": "channel-param", "channel": id_b, "param": 0}}));
+    run(&mut s, "automation.add", json!({"target": {"type": "channel-param", "channel": id_c, "param": 0}}));
+    s.view.automation.clip = Some(1);
+    s.view.automation.props = Some(1);
+    let curve_b = s.project.automation[1].clone();
+
+    // Load a different instrument kind into channel A, removing curve A.
+    let mut other = Session::default();
+    run(&mut other, "channel.add", json!({"kind": "sampler", "name": "Other"}));
+    let (state_bytes, _) = other.channel_state_bytes(Some(other.channel)).unwrap();
+    s.load_channel_state_bytes(Some(ch_a), "other.loopchan", &state_bytes).unwrap();
+    assert_eq!(s.project.automation.len(), 2);
+    assert_eq!(s.view.automation.clip, Some(0));
+    assert_eq!(s.view.automation.props, Some(0));
+    assert_eq!(s.project.automation[0], curve_b);
 }

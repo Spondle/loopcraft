@@ -590,13 +590,19 @@ impl Session {
     /// filesystem path.
     pub fn open_project_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<Vec<String>> {
         let warnings = open_project_from_bytes(self, name, bytes, None, false)?;
-        self.sync();
+        self.finish_project_open();
         Ok(warnings)
     }
 
-    /// Serializes the open project as JSON bytes (pretty-printed, as `file.save` writes it).
-    pub fn project_json_bytes(&self) -> Result<Vec<u8>> {
-        project_bytes(self)
+    /// Serializes the open project as JSON bytes (pretty-printed, as `file.save` writes it),
+    /// collecting current installed-plugin states from a clone without mutating the session.
+    /// Returns `(bytes, warnings)`.
+    pub fn project_json_bytes(&self) -> Result<(Vec<u8>, Vec<String>)> {
+        let mut project = (*self.project).clone();
+        let (_, too_large) = self.with_renderer(|r| r.hosts()).store_or_name(&mut project);
+        let warnings = crate::hosting::too_large_warnings(&project, &too_large, "file");
+        let bytes = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
+        Ok((bytes, warnings))
     }
 }
 
