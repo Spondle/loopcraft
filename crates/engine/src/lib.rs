@@ -134,6 +134,10 @@ pub const LINKS: &[(&str, &str, &str)] = &[
 ];
 
 /// The most bytes read from one file: more is no project, sample or SoundFont, and may not fit in memory.
+/// The most in-memory MIDI files kept in a session (e.g. from browser file picks or drops).
+const MAX_MEMORY_MIDI_FILES: usize = 16;
+
+/// Files larger than this (2 GiB) are refused before reading them whole.
 const MAX_FILE_BYTES: u64 = 1 << 31;
 
 /// Reads a whole file a user, an agent or a project named. Only a regular file of a size that
@@ -582,6 +586,9 @@ pub struct Session {
     pub jobs: jobs::Jobs,
     /// The audio editor's edits not yet applied, and its clipboard.
     pub(crate) editing: audiochain::Editing,
+    /// In-memory MIDI files loaded from bytes (e.g. browser file picks or drops), capped to bound memory.
+    midi_files: std::collections::BTreeMap<String, Vec<u8>>,
+    midi_order: std::collections::VecDeque<String>,
     /// Performance mode: on or off, the launch quantisation, the clips' launch modes, the take.
     pub perform: perform::State,
 }
@@ -672,6 +679,8 @@ impl Session {
             keep_recent: false,
             jobs: jobs::Jobs::default(),
             editing: audiochain::Editing::default(),
+            midi_files: std::collections::BTreeMap::new(),
+            midi_order: std::collections::VecDeque::new(),
             perform: perform::State::default(),
         };
         s.load_samples();
@@ -891,6 +900,109 @@ impl Session {
     /// Registers a parsed SoundFont under `name`, as [`Session::add_sample`] does audio.
     pub fn add_soundfont(&mut self, name: &str, font: SoundFont) {
         Arc::make_mut(&mut self.bank).fonts.insert(name.to_string(), Arc::new(font));
+    }
+
+    /// Decodes audio from `bytes` (preserving WAV cue markers) and registers it under `name`.
+    pub fn load_sample_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(Error::Io(format!("{name}: the file is too large to load")));
+        }
+        let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        let markers = loopcraft_audiofile::wav_markers(&bytes);
+        let buf = loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| Error::Io(format!("{name}: {e}")))?;
+        audioedit::forget_files(self, &[name.to_string()]);
+        self.add_marked_sample(name, buf, markers);
+        self.sync();
+        Ok(())
+    }
+
+    /// Parses a SoundFont from `bytes` and registers it under `name`.
+    pub fn load_soundfont_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(Error::Io(format!("{name}: the file is too large to load")));
+        }
+        let parsed = loopcraft_audiofile::parse_sf2(bytes).map_err(|e| Error::Io(format!("{name}: {e}")))?;
+        self.add_soundfont(name, parsed);
+        self.sync();
+        Ok(())
+    }
+
+    /// Stores raw MIDI file `bytes` under `name` so `file.midiInfo`, `view.midiImport` and
+    /// `file.importMidi` can read them without a filesystem path (ungranted sessions only).
+    /// Keeps at most [`MAX_MEMORY_MIDI_FILES`] files, evicting the oldest entry.
+    pub fn add_midi_bytes(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
+        if bytes.len() as u64 > midiio::MAX_FILE {
+            return Err(Error::Io(format!("{name}: a MIDI file of more than {} MB is not read", midiio::MAX_FILE >> 20)));
+        }
+        if let Some(at) = self.midi_order.iter().position(|existing| existing == name) {
+            self.midi_order.remove(at);
+        } else if self.midi_order.len() >= MAX_MEMORY_MIDI_FILES
+            && let Some(oldest) = self.midi_order.pop_front()
+        {
+            self.midi_files.remove(&oldest);
+        }
+        self.midi_order.push_back(name.to_string());
+        self.midi_files.insert(name.to_string(), bytes);
+        Ok(())
+    }
+
+    /// Removes any in-memory MIDI bytes registered under `name`.
+    pub fn forget_midi_bytes(&mut self, name: &str) {
+        self.midi_files.remove(name);
+        self.midi_order.retain(|existing| existing != name);
+    }
+
+    pub(crate) fn midi_bytes(&self, name: &str) -> Option<&[u8]> {
+        self.midi_files.get(name).map(Vec::as_slice)
+    }
+
+    /// Runs an undoable project edit outside command dispatch (used by byte-based state loaders).
+    pub(crate) fn run_undoable(&mut self, label: &'static str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
+        patterns::identify_appended(self);
+        let pattern_ids = self.pattern_ids.clone();
+        let track_edits = self.track_edits;
+        let editor = (self.editing.work.clone(), self.editing.clipboard.clone(), self.view.audio_editor.clone());
+        let result = f(self);
+        if result.is_err() {
+            self.unkept.clear();
+            (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
+            self.pattern_ids = pattern_ids;
+            (self.editing.work, self.editing.clipboard, self.view.audio_editor) = editor;
+            return result;
+        }
+        if !Arc::ptr_eq(&before, &self.project) {
+            prune(&mut self.project);
+            midiio::follow_channel(self);
+            self.renumbered(&before, "");
+            pianoroll::follow(self);
+        }
+        if !Arc::ptr_eq(&before, &self.project) && same_project(&before, &self.project) && self.view.arrange.armed == armed && self.pattern_ids == pattern_ids {
+            self.project = before.clone();
+        }
+        if !Arc::ptr_eq(&before, &self.project) {
+            let (rack, mixer) = shown_in_panels(&before, &self.project);
+            self.revision += 1;
+            if rack {
+                self.rack_revision = self.revision;
+            }
+            if mixer {
+                self.mixer_revision = self.revision;
+            }
+            let (left, now) = (before.clone(), self.project.clone());
+            hosting::let_go(self, &left, Some(&mut before), &now);
+            let selection = HistorySelection { pattern: selected.0, insert: selected.2, leaving_pattern: self.pattern };
+            self.undo.push((before, label, self.track_edits != track_edits, pattern_ids, selection));
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.last_drag = None;
+            self.redo.clear();
+            self.dirty = true;
+        }
+        self.sync();
+        let unkept = std::mem::take(&mut self.unkept);
+        result.map(|value| with_warnings(value, unkept))
     }
 
     /// Drops what the bank holds of each file in `paths`, so the next load reads it again, and the

@@ -1174,3 +1174,103 @@ fn undo_and_redo_keep_the_selected_mixer_track() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.insert, 4);
 }
+
+#[test]
+fn byte_based_project_audio_soundfont_and_state_round_trip() {
+    let mut s = Session::default();
+    run(&mut s, "transport.tempo", json!({"bpm": 132}));
+    run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Lead"}));
+    let lead = s.channel;
+    run(&mut s, "channel.set", json!({"volume": 0.45, "pan": -0.25}));
+    run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "reverb"}));
+
+    // Project JSON bytes round-trip and leave `path` and `dirty` cleared.
+    let project_bytes = s.project_json_bytes().unwrap();
+    let mut reopened = Session { path: Some("old.loopproj".into()), ..Session::default() };
+    run(&mut reopened, "transport.tempo", json!({"bpm": 90}));
+    let warnings = reopened.open_project_bytes("song.loopproj", &project_bytes).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reopened.project.tempo, 132.0);
+    assert!(reopened.path.is_none() && !reopened.dirty && !reopened.can_undo());
+
+    // Newer project version opens untitled with a warning; damaged JSON leaves the project untouched.
+    let mut newer: Value = serde_json::from_slice(&project_bytes).unwrap();
+    newer["version"] = json!(loopcraft_project::VERSION + 1);
+    let newer_warnings = reopened.open_project_bytes("future.loopproj", &serde_json::to_vec(&newer).unwrap()).unwrap();
+    assert!(newer_warnings.iter().any(|w| w.contains("untitled")), "{newer_warnings:?}");
+    let before = reopened.project.clone();
+    assert!(reopened.open_project_bytes("bad.loopproj", b"{ broken").is_err());
+    assert_eq!(reopened.project, before);
+
+    // Sample bytes decode WAV cue markers and stay in memory for `file.importSample`.
+    let buf = loopcraft_dsp::AudioBuffer { sample_rate: 44100, channels: vec![[0.0, 0.25, -0.25, 0.0].repeat(100)] };
+    let wav = loopcraft_audiofile::mark_wav(loopcraft_audiofile::encode_wav(&buf, loopcraft_audiofile::WavFormat::Pcm16), &[0, 200]).unwrap();
+    reopened.load_sample_bytes("mem/loop.wav", wav).unwrap();
+    assert_eq!(reopened.bank.markers.get("mem/loop.wav").map(|m| &m[..]), Some(&[0usize, 200][..]));
+    let rev = reopened.sample_revision("mem/loop.wav");
+    assert!(rev > 0);
+    let imported = run(&mut reopened, "file.importSample", json!({"path": "mem/loop.wav"}));
+    assert!(imported["warnings"].as_array().unwrap().is_empty(), "{imported}");
+    assert!(reopened.load_sample_bytes("mem/bad.wav", b"not audio".to_vec()).is_err());
+
+    // SoundFont bytes parse and register without touching disk.
+    let sf2 = sf2_fixture::tiny();
+    reopened.load_soundfont_bytes("mem/tiny.sf2", &sf2).unwrap();
+    assert!(reopened.soundfont("mem/tiny.sf2").is_some());
+    assert!(reopened.load_soundfont_bytes("mem/bad.sf2", b"not sf2").is_err());
+
+    // Channel and mixer state bytes round-trip with undo support; invalid input leaves project unchanged.
+    let (chan_bytes, chan_warnings) = s.channel_state_bytes(Some(lead)).unwrap();
+    assert!(chan_warnings.is_empty(), "{chan_warnings:?}");
+    let prev_chan = reopened.project.channels[0].clone();
+    reopened.load_channel_state_bytes(Some(0), "lead.loopchan", &chan_bytes).unwrap();
+    assert_eq!(reopened.project.channels[0].plugin.kind, loopcraft_project::PluginKind::Pluck);
+    assert_eq!(reopened.project.channels[0].volume, 0.45);
+    assert!(reopened.dirty && reopened.can_undo());
+    run(&mut reopened, "edit.undo", json!({}));
+    assert_eq!(reopened.project.channels[0], prev_chan);
+    assert!(reopened.load_channel_state_bytes(Some(0), "bad.loopchan", b"{}").is_err());
+
+    let (mix_bytes, mix_warnings) = s.mixer_state_bytes(Some(1)).unwrap();
+    assert!(mix_warnings.is_empty(), "{mix_warnings:?}");
+    let prev_mix = reopened.project.mixer[2].clone();
+    reopened.load_mixer_state_bytes(Some(2), "fx.loopmix", &mix_bytes).unwrap();
+    assert_eq!(reopened.project.mixer[2].effects.len(), 1);
+    run(&mut reopened, "edit.undo", json!({}));
+    assert_eq!(reopened.project.mixer[2], prev_mix);
+    assert!(reopened.load_mixer_state_bytes(Some(2), "bad.loopmix", b"{}").is_err());
+}
+
+#[test]
+fn in_memory_midi_bytes_round_trip_evict_and_respect_grants() {
+    let mut s = Session::default();
+    run(&mut s, "channel.add", json!({"kind": "pluck", "name": "Keys"}));
+    run(&mut s, "note.add", json!({"start": 0, "len": 96, "key": 60}));
+    run(&mut s, "note.add", json!({"start": 96, "len": 96, "key": 64}));
+    let (midi_bytes, meta) = s.export_midi_bytes(&json!({"what": "pattern"})).unwrap();
+    assert_eq!(meta["notes"], 2);
+    assert!(midi_bytes.starts_with(b"MThd"));
+
+    let mut target = Session::default();
+    target.add_midi_bytes("mem/melody.mid", midi_bytes.clone()).unwrap();
+    assert_eq!(run(&mut target, "file.midiInfo", json!({"path": "mem/melody.mid"}))["notes"], 2);
+    assert_eq!(run(&mut target, "view.midiImport", json!({"path": "mem/melody.mid"}))["open"], true);
+    let imported = run(&mut target, "file.importMidi", json!({"path": "mem/melody.mid", "mode": "appendChannels"}));
+    assert_eq!(imported["notes"], 2);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(target.project.patterns[0].notes.values().all(Vec::is_empty));
+
+    // A granted (MCP/agent) session never reads from the in-memory MIDI cache.
+    let grants = craft_mcp::roots::Roots::new(&[], &[]).unwrap();
+    let mut granted = Session::held(grants);
+    granted.add_midi_bytes("mem/melody.mid", midi_bytes.clone()).unwrap();
+    assert!(granted.execute("file.midiInfo", &json!({"path": "mem/melody.mid"})).is_err());
+
+    // Bounded cache evicts the oldest distinct key past MAX_MEMORY_MIDI_FILES.
+    target.forget_midi_bytes("mem/melody.mid");
+    for i in 0..=MAX_MEMORY_MIDI_FILES {
+        target.add_midi_bytes(&format!("mem/{i}.mid"), midi_bytes.clone()).unwrap();
+    }
+    assert!(target.midi_bytes("mem/0.mid").is_none());
+    assert!(target.midi_bytes(&format!("mem/{MAX_MEMORY_MIDI_FILES}.mid")).is_some());
+}
