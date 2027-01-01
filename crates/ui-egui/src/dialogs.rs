@@ -110,6 +110,29 @@ impl FileDialog {
             FileDialog::OpenChannelState => open("channelState", "Channel state", &[CHANNEL_STATE_EXTENSION]),
         }
     }
+
+    /// Why this chooser cannot run in the browser yet, if unsupported.
+    pub(crate) fn browser_unsupported_reason(self) -> Option<&'static str> {
+        match self {
+            FileDialog::Open
+            | FileDialog::ImportAudio
+            | FileDialog::OpenSoundFont
+            | FileDialog::ImportMidi
+            | FileDialog::OpenZip
+            | FileDialog::OpenMixerState
+            | FileDialog::OpenChannelState => None,
+            FileDialog::Save
+            | FileDialog::ExportWav
+            | FileDialog::ExportFlac
+            | FileDialog::ExportMp3
+            | FileDialog::ExportOgg
+            | FileDialog::ExportMidi
+            | FileDialog::ExportZip
+            | FileDialog::SaveMixerState
+            | FileDialog::SaveChannelState => Some("Saving and exporting files is not supported in the browser yet"),
+            FileDialog::ExportFolder | FileDialog::PluginFolder => Some("Folder selection is not supported in the browser"),
+        }
+    }
 }
 
 /// What an answered pick runs: a command with the path in its parameters, the same for a folder, or
@@ -198,8 +221,6 @@ pub(crate) struct Pending {
     after_save: Option<Waiting>,
     /// The command that closes the project renders still run for.
     jobs: Option<Waiting>,
-    /// Counter for unique browser-imported asset keys so two imports sharing a name never collide.
-    next_import_id: u64,
     /// Counter for ID-bound staged byte opens so concurrent prompts cannot cross-wire continuations.
     next_staged_id: u64,
     /// Bytes waiting behind an unsaved-changes or render-job prompt, keyed by staged open ID.
@@ -482,7 +503,7 @@ pub(crate) fn dropped_files(app: &mut LoopcraftApp, files: Vec<craft::ui::contra
                 match kind {
                     "project" => open_bytes(app, false, name, bytes, None),
                     "midi" => {
-                        let key = unique_memory_path(app, &name);
+                        let key = unique_memory_path(&name, &bytes);
                         if let Err(e) = app.session.add_midi_bytes(&key, bytes) {
                             app.status = e.to_string();
                         } else {
@@ -490,7 +511,7 @@ pub(crate) fn dropped_files(app: &mut LoopcraftApp, files: Vec<craft::ui::contra
                         }
                     }
                     "soundfont" => {
-                        let key = unique_memory_path(app, &name);
+                        let key = unique_memory_path(&name, &bytes);
                         if let Err(e) = app.session.load_soundfont_bytes(&key, &bytes) {
                             app.status = e.to_string();
                         } else {
@@ -498,7 +519,7 @@ pub(crate) fn dropped_files(app: &mut LoopcraftApp, files: Vec<craft::ui::contra
                         }
                     }
                     _ => {
-                        let key = unique_memory_path(app, &name);
+                        let key = unique_memory_path(&name, &bytes);
                         if let Err(e) = app.session.load_sample_bytes(&key, bytes) {
                             app.status = e.to_string();
                         } else {
@@ -515,17 +536,16 @@ fn is_ext(name: &str, ext: &str) -> bool {
     std::path::Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// Allocates a unique internal asset key while preserving the file's basename and extension for
-/// display, kind detection, and decoding.
-fn unique_memory_path(app: &mut LoopcraftApp, filename: &str) -> String {
+/// Allocates a content-addressed internal asset key while preserving the file's basename and
+/// extension for display, kind detection, and decoding.
+fn unique_memory_path(filename: &str, bytes: &[u8]) -> String {
     let base: String = std::path::Path::new(filename)
         .file_name()
         .and_then(|n| n.to_str())
         .map(|s| s.chars().filter(|c| !c.is_control() && *c != '/' && *c != '\\').collect())
         .unwrap_or_default();
     let base = if base.is_empty() { "import".to_owned() } else { base };
-    app.pending.next_import_id = app.pending.next_import_id.wrapping_add(1);
-    format!("browser/{}/{base}", app.pending.next_import_id)
+    loopcraft_engine::memory_asset_key("browser", &base, bytes)
 }
 
 /// Continues a byte-based open that waited behind an unsaved-changes or render-job prompt.
@@ -643,6 +663,9 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             }
             (Some(PromptChoice::Alternate), Some(waiting), _) => {
                 if let Some(waiting) = answer_staged(app, waiting) {
+                    if let Some(dropped) = app.jobs.after.take() {
+                        app.pending.discard_staged_if_matching(&dropped.then.1);
+                    }
                     let _ = app.session.cancel_jobs(None);
                     waiting.run(app, |app, (id, params)| app.invoke_with(&id, params));
                 }
@@ -764,6 +787,12 @@ fn send_pick(app: &mut LoopcraftApp, ui: &Ui) {
         return;
     };
     let files = host.files();
+    if files.browser_saves()
+        && let Some(why) = dialog.browser_unsupported_reason()
+    {
+        app.status = why.into();
+        return;
+    }
     if let Some((old, _)) = app.pick.take() {
         files.forget(old);
     }
@@ -921,7 +950,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
         Then::Run("file.open", _, let_go) => open_bytes(app, false, name, bytes, let_go),
         Then::Run("file.openZip", _, let_go) => open_bytes(app, true, name, bytes, let_go),
         Then::Run("file.importSample", mut params, _) => {
-            let key = unique_memory_path(app, &name);
+            let key = unique_memory_path(&name, &bytes);
             if is_ext(&name, "sf2") {
                 match app.session.load_soundfont_bytes(&key, &bytes) {
                     Ok(()) => {
@@ -940,7 +969,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::Run("channel.sample", mut params, _) => {
-            let key = unique_memory_path(app, &name);
+            let key = unique_memory_path(&name, &bytes);
             let target = params["channel"].as_u64().map_or(app.session.channel, |c| c as usize);
             let is_font =
                 app.session.project.channels.get(target).is_some_and(|ch| ch.plugin.kind == loopcraft_project::PluginKind::SoundFont) || is_ext(&name, "sf2");
@@ -954,7 +983,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::Run("pads.load", mut params, _) => {
-            let key = unique_memory_path(app, &name);
+            let key = unique_memory_path(&name, &bytes);
             match app.session.load_sample_bytes(&key, bytes) {
                 Ok(()) => {
                     set_param(&mut params, "path", json!(key));
@@ -964,7 +993,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::Set(id, mut params, field) => {
-            let key = unique_memory_path(app, &name);
+            let key = unique_memory_path(&name, &bytes);
             match app.session.load_sample_bytes(&key, bytes) {
                 Ok(()) => {
                     set_param(&mut params, field, json!(key));
@@ -974,7 +1003,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::Run("file.importMidi", mut params, let_go) => {
-            let key = unique_memory_path(app, &name);
+            let key = unique_memory_path(&name, &bytes);
             match app.session.add_midi_bytes(&key, bytes) {
                 Ok(()) => {
                     set_param(&mut params, "path", json!(key));
@@ -987,7 +1016,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
             }
         }
         Then::SoundFont(expected) => {
-            let key = unique_memory_path(app, &name);
+            let key = unique_memory_path(&name, &bytes);
             match app.session.load_soundfont_bytes(&key, &bytes) {
                 Ok(()) => {
                     if let Some(dialog) = app.session.view.midi_import.as_mut()
@@ -1379,5 +1408,60 @@ mod tests {
 
         let _ = busy_rig.h.state_mut().session.cancel_jobs(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_job_discards_prior_queued_open_continuation() {
+        let dir = crate::rig::sandbox("staged-open-cancel-job");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::default();
+        session.execute("file.openDemo", &json!({})).unwrap();
+        session.jobs.sliced = true;
+        session.execute("playlist.addClip", &json!({"start": loopcraft_project::PPQ * 4 * 200})).unwrap();
+        session.dirty = false;
+        let out = dir.join("mix.wav");
+        session.execute("file.export", &json!({"path": out.to_str().unwrap(), "background": true, "mode": "song"})).unwrap();
+        let mut rig = Rig::with(session, 0.25);
+
+        let drop_file = |name: &str, bytes: Vec<u8>| {
+            let mut file = OsFile::default();
+            file.name = name.into();
+            file.bytes = Some(Arc::from(bytes));
+            file
+        };
+        dropped_files(rig.h.state_mut(), vec![drop_file("a.loopproj", project_bytes(125.0))]);
+        rig.frames(2);
+        rig.click("confirm.wait");
+        rig.frames(2);
+        dropped_files(rig.h.state_mut(), vec![drop_file("b.loopproj", project_bytes(160.0))]);
+        rig.frames(2);
+        rig.click("confirm.canceljob");
+        rig.frames(5);
+        assert_eq!(rig.app().session.project.tempo, 160.0);
+        assert!(rig.app().jobs.after.is_none());
+        assert!(rig.app().pending.staged_opens.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_asset_keys_differ_across_sessions_and_save_folders_report_unsupported() {
+        let mut rig_a = Rig::with(Session::default(), 0.05);
+        rig_a.files().queue(Picked::Contents(vec![("kick.wav".into(), wav_bytes_repeats(32))]));
+        rig_a.h.state_mut().invoke("file.importSample");
+        rig_a.frames(3);
+        let key_a = rig_a.app().session.project.channels.last().unwrap().plugin.sample.clone();
+
+        let mut rig_b = Rig::with(Session::default(), 0.05);
+        rig_b.files().queue(Picked::Contents(vec![("kick.wav".into(), wav_bytes_repeats(80))]));
+        rig_b.h.state_mut().invoke("file.importSample");
+        rig_b.frames(3);
+        let key_b = rig_b.app().session.project.channels.last().unwrap().plugin.sample.clone();
+        assert_ne!(key_a, key_b);
+        assert!(key_a.starts_with("browser/") && key_a.ends_with("/kick.wav"));
+        assert!(key_b.starts_with("browser/") && key_b.ends_with("/kick.wav"));
+
+        assert!(FileDialog::Save.browser_unsupported_reason().is_some());
+        assert!(FileDialog::ExportFolder.browser_unsupported_reason().is_some());
+        assert!(FileDialog::Open.browser_unsupported_reason().is_none());
     }
 }
