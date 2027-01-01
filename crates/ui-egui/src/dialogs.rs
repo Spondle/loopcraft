@@ -270,6 +270,19 @@ impl Pending {
     }
 }
 
+/// Answers a continuation, discarding any staged open bytes it held when another agent's grants
+/// reject it.
+fn answer_staged(app: &mut LoopcraftApp, waiting: Waiting) -> Option<Waiting> {
+    let staged = waiting.then.1.get("_staged").and_then(Value::as_u64);
+    let answered = waiting.answered(app);
+    if answered.is_none()
+        && let Some(id) = staged
+    {
+        app.pending.staged_opens.remove(&id);
+    }
+    answered
+}
+
 /// Opens the question `dialog`. The one of its kind that it replaces is cancelled, which is no answer
 /// to this one.
 fn open_question<D: StackDialog>(app: &mut LoopcraftApp, dialog: D) {
@@ -600,13 +613,13 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         let then = app.pending.unsaved.take();
         match (result.ok().map(|answer| answer.answer), then) {
             (Some(CloseAnswer::Save), Some(waiting)) => {
-                if let Some(waiting) = waiting.answered(app) {
+                if let Some(waiting) = answer_staged(app, waiting) {
                     save_first(app, waiting);
                 }
             }
             (Some(CloseAnswer::DontSave), Some(waiting)) => {
                 let asked_at = std::mem::take(&mut app.pending.asked_at);
-                if let Some(waiting) = waiting.answered(app) {
+                if let Some(waiting) = answer_staged(app, waiting) {
                     waiting.run(app, |app, (id, params)| go_on(app, &id, params, &asked_at));
                 }
             }
@@ -622,12 +635,14 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         match (choice, jobs, replace) {
             // The command runs once the renders have ended (`jobs::show` sees to it), or now without them.
             (Some(PromptChoice::Proceed), Some(waiting), _) => {
-                if let Some(waiting) = waiting.answered(app) {
-                    app.jobs.after = Some(waiting);
+                if let Some(waiting) = answer_staged(app, waiting)
+                    && let Some(replaced) = app.jobs.after.replace(waiting)
+                {
+                    app.pending.discard_staged_if_matching(&replaced.then.1);
                 }
             }
             (Some(PromptChoice::Alternate), Some(waiting), _) => {
-                if let Some(waiting) = waiting.answered(app) {
+                if let Some(waiting) = answer_staged(app, waiting) {
                     let _ = app.session.cancel_jobs(None);
                     waiting.run(app, |app, (id, params)| app.invoke_with(&id, params));
                 }
@@ -714,7 +729,10 @@ fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value,
         .answer_key(PromptChoice::Proceed, "replace")
         .answer_key(PromptChoice::Cancel, "cancel");
     open_question(app, prompt);
-    (app.pending.replace, app.pending.jobs) = (Some(Waiting::new(app, (command, params, app.session.project.clone(), file))), None);
+    if let Some(old) = app.pending.jobs.take() {
+        app.pending.discard_staged_if_matching(&old.then.1);
+    }
+    app.pending.replace = Some(Waiting::new(app, (command, params, app.session.project.clone(), file)));
 }
 
 /// Whether `preset.save` with these parameters would replace a preset the user has.
@@ -796,8 +814,8 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
         if let Some(waiting) = app.pending.after_save.take() {
             waiting.run(app, after_saved);
         }
-    } else if !waiting {
-        app.pending.after_save = None;
+    } else if !waiting && let Some(dropped) = app.pending.after_save.take() {
+        app.pending.discard_staged_if_matching(&dropped.then.1);
     }
 }
 
@@ -808,12 +826,15 @@ fn save_first(app: &mut LoopcraftApp, waiting: Waiting) {
     app.status.clear();
     app.pending.plugins_asked_at = None;
     if app.exec("audio.commit", json!({})).is_none() {
+        app.pending.discard_staged_if_matching(&waiting.then.1);
         return;
     }
     app.invoke("file.save");
     // A save that asks for its path goes on once the pick has saved.
     if app.session.dirty {
-        app.pending.after_save = Some(waiting);
+        if let Some(replaced) = app.pending.after_save.replace(waiting) {
+            app.pending.discard_staged_if_matching(&replaced.then.1);
+        }
     } else {
         waiting.run(app, after_saved);
     }
@@ -831,6 +852,7 @@ fn after_saved(app: &mut LoopcraftApp, (id, params): (String, Value)) {
         app.pending.confirmed = !app.has_unsaved_work();
         app.invoke_with(&id, params);
     } else {
+        app.pending.discard_staged_if_matching(&params);
         app.status = format!("{} (saved; the project stays open so this can be read: choose the command again to go on)", app.status);
     }
 }
@@ -1297,6 +1319,65 @@ mod tests {
             rig.frames(3);
         }
         assert_eq!(rig.app().session.project.tempo, 125.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_byte_opens_are_discarded_when_save_is_cancelled_aborted_or_replaced() {
+        let mut rig = Rig::with(Session::default(), 0.05);
+        let drop_file = |name: &str, bytes: Vec<u8>| {
+            let mut file = OsFile::default();
+            file.name = name.into();
+            file.bytes = Some(Arc::from(bytes));
+            file
+        };
+
+        // Dirty untitled project -> drop project -> choose Save -> cancel Save pick.
+        rig.run("transport.tempo", json!({"bpm": 103.0}));
+        dropped_files(rig.h.state_mut(), vec![drop_file("next.loopproj", project_bytes(142.0))]);
+        assert_eq!(rig.app().pending.staged_opens.len(), 1);
+        rig.frames(2);
+        rig.files().queue(Picked::Paths(Vec::new()));
+        rig.click("confirm.save");
+        rig.frames(3);
+        assert!(rig.app().pending.after_save.is_none());
+        assert!(rig.app().pending.staged_opens.is_empty(), "cancelled Save pick must discard staged bytes");
+        assert_eq!(rig.app().session.project.tempo, 103.0);
+
+        // after_saved warning abort must discard staged bytes instead of leaking them.
+        let id = rig.h.state_mut().pending.stage_open(StagedOpen { zip_only: false, name: "warn.loopproj".into(), bytes: project_bytes(155.0) });
+        rig.h.state_mut().status = "a plugin could not keep its state".into();
+        after_saved(rig.h.state_mut(), ("file.open".into(), json!({"_staged": id})));
+        assert!(rig.app().pending.staged_opens.is_empty());
+
+        // Replacing app.jobs.after discards the superseded continuation's staged bytes.
+        let dir = crate::rig::sandbox("staged-open-replace");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::default();
+        session.execute("file.openDemo", &json!({})).unwrap();
+        session.jobs.sliced = true;
+        session.execute("playlist.addClip", &json!({"start": loopcraft_project::PPQ * 4 * 200})).unwrap();
+        session.dirty = false;
+        let out = dir.join("mix.wav");
+        session.execute("file.export", &json!({"path": out.to_str().unwrap(), "background": true, "mode": "song"})).unwrap();
+        let mut busy_rig = Rig::with(session, 0.25);
+        assert!(busy_rig.app().session.jobs.busy());
+
+        dropped_files(busy_rig.h.state_mut(), vec![drop_file("old.loopproj", project_bytes(110.0))]);
+        busy_rig.frames(2);
+        busy_rig.click("confirm.wait");
+        busy_rig.frames(2);
+        assert_eq!(busy_rig.app().pending.staged_opens.len(), 1);
+        let old_id = busy_rig.app().pending.staged_opens.keys().copied().next().unwrap();
+
+        dropped_files(busy_rig.h.state_mut(), vec![drop_file("new.loopproj", project_bytes(120.0))]);
+        busy_rig.frames(2);
+        busy_rig.click("confirm.wait");
+        busy_rig.frames(2);
+        assert!(!busy_rig.app().pending.staged_opens.contains_key(&old_id));
+        assert_eq!(busy_rig.app().pending.staged_opens.len(), 1);
+
+        let _ = busy_rig.h.state_mut().session.cancel_jobs(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
