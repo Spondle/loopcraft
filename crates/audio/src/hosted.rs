@@ -316,6 +316,7 @@ impl Edits {
             self.batch.push(change);
             self.batch_seqs.push(0);
         }
+        let before = self.pending.len();
         let mut i = 0;
         while i < self.pending.len() {
             let Some(&(u, change, seq)) = self.pending.get(i) else { break };
@@ -344,6 +345,9 @@ impl Edits {
                 i += 1;
             }
         }
+        if self.pending.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+        }
         (&self.batch, &self.batch_seqs)
     }
 
@@ -368,6 +372,7 @@ impl Edits {
     /// Drops edits for plugins that are no longer in `project` or whose loaded copy in `hosts`
     /// belongs to another plugin under the same uid.
     pub(crate) fn retain_active(&mut self, project: &Project, hosts: &Hosts) {
+        let before = self.pending.len();
         self.pending.retain(|(uid, _, _)| {
             let entry = project
                 .channels
@@ -377,6 +382,9 @@ impl Edits {
                 .find(|h| h.uid == *uid);
             entry.is_some_and(|h| hosts.get(*uid).is_none() || hosts.plays(h))
         });
+        if self.pending.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub(crate) fn held(&self) -> usize {

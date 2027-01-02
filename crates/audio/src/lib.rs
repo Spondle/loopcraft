@@ -1631,7 +1631,7 @@ impl Renderer {
         self.hosted_edits.pending_uids()
     }
 
-    /// Monotonic counter bumped each time a live hosted parameter edit is accepted.
+    /// Monotonic counter bumped whenever the pending hosted-edit queue changes (queued, delivered, or pruned).
     pub fn hosted_edits_revision(&self) -> u64 {
         self.hosted_edits.revision()
     }

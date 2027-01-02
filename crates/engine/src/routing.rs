@@ -1823,6 +1823,30 @@ mod tests {
         knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
         knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
 
+        // Partial delivery (active plugin delivers while disabled effect stays pending) refreshes
+        // the recovery copy once without re-triggering writes for unchanged pending edits.
+        knobs.edit().mixer[1].effects[0].enabled = false;
+        knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        let fx_param3 = json!({"type": "effect-plugin-param", "insert": 1, "slot": 0, "id": 3});
+        knobs.execute("controller.link", &json!({"target": fx_param3, "cc": 75})).unwrap();
+        knobs.execute("controller.input", &json!({"cc": 74, "value": 0.85})).unwrap();
+        knobs.execute("controller.input", &json!({"cc": 75, "value": 0.3})).unwrap();
+        assert!(knobs.autosave().unwrap());
+        let recovered_before: Project = serde_json::from_slice(&std::fs::read(knobs.copy.as_ref().unwrap().path()).unwrap()).unwrap();
+        let before_state = recovered_before.channels[1].plugin.hosted.as_ref().unwrap().state.clone();
+        assert!(!knobs.autosave().unwrap(), "unchanged pending edits do not rewrite recovery");
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        assert!(knobs.with_renderer(|r| r.has_pending_hosted_edits()), "disabled fx remains pending");
+        assert!(knobs.autosave().unwrap(), "partial delivery refreshes recovery copy");
+        assert!(knobs.autosaved_pending.is_some());
+        let recovered_after: Project = serde_json::from_slice(&std::fs::read(knobs.copy.as_ref().unwrap().path()).unwrap()).unwrap();
+        let after_state = recovered_after.channels[1].plugin.hosted.as_ref().unwrap().state.clone();
+        assert_ne!(after_state, before_state, "recovery copy captures delivered active plugin state");
+        assert!(!knobs.autosave().unwrap(), "subsequent calls while fx stays disabled do not rewrite");
+        knobs.edit().mixer[1].effects[0].enabled = true;
+        knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+
         // Learning a project link for an unloaded hosted plugin dirties the session and bumps revision.
         let mut unloaded = Session::default();
         unloaded.edit().channels[1].plugin = Plugin::of_hosted(Hosted { id: "missing".into(), name: "missing".into(), uid: 9399, ..Hosted::default() }, true);

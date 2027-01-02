@@ -139,6 +139,11 @@ impl RecoveryCopy {
         serde_json::to_vec(project).is_ok_and(|json| has(&self.path, &json))
     }
 
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Whether the file still is what this session read or wrote. One that is gone is not.
     fn is_unchanged(&self) -> std::io::Result<bool> {
         match crate::read_file(&self.path) {

@@ -1647,4 +1647,10 @@ fn pending_queue_full_rejects_new_param_and_allows_updating_existing() {
     assert!(edits.set(146, 0, 0.9), "updating an existing pending parameter must still succeed");
     assert_eq!(edits.revision(), rev + 1);
     assert!(!edits.set(146, 0, f32::NAN));
+    let rev_before_take = edits.revision();
+    let _ = edits.take_for(999, &[]);
+    assert_eq!(edits.revision(), rev_before_take, "taking for an unrelated uid leaves revision unchanged");
+    let (taken, _) = edits.take_for(146, &[]);
+    assert_eq!(taken.len(), 512);
+    assert!(edits.revision() > rev_before_take, "removing pending edits advances revision");
 }
