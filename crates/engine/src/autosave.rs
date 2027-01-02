@@ -392,6 +392,12 @@ impl Session {
         states.any(|(was, is)| was.state != is.state && self.shown_editors.contains(&is.uid))
     }
 
+    /// Records the current compact-serialized project bytes as already saved or backed up for
+    /// `self.path` so unchanged pending MIDI edits do not create duplicate timed backups.
+    pub(crate) fn note_backed_up(&mut self) {
+        self.backed_up = self.path.as_ref().and_then(|project| serde_json::to_vec(&*self.project).ok().map(|json| (project.clone(), mark_of(&json))));
+    }
+
     fn write_copy(&mut self, pending_key: Option<(u64, u64)>) -> Result<bool> {
         let dir = data_dir().ok_or_else(|| Error::Io("no user data folder for the recovery copy".into()))?;
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", dir.display()));
@@ -399,7 +405,8 @@ impl Session {
         let path = new_name(&dir);
         let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
         let written = craft_atomic::write_new(&path, &json).map_err(io);
-        let copy = RecoveryCopy { path, mark: mark_of(&json), whole: true };
+        let mark = mark_of(&json);
+        let copy = RecoveryCopy { path, mark, whole: true };
         // The last copy goes only now that the work has another. (The file can be there though the
         // write failed: its folder could not be flushed.)
         if written.is_ok() || has(&copy.path, &json) {
@@ -412,17 +419,19 @@ impl Session {
         written?;
         // A copy that was gone or damaged is written again, and is no other version for the backups.
         let changed = self.autosaved != Some(self.revision);
+        let was_pending = self.autosaved_pending.is_some();
         (self.autosaved, self.autosaved_pending) = (Some(self.revision), pending_key);
         // A named project also keeps each changed copy among its backups, stamped with the time it
         // is written there. From the bytes in hand: another session may have removed the file.
-        if changed
-            && let Some(project) = &self.path
-            && let Err(e) = crate::workspace::keep_backup(project, |part| std::fs::write(part, &json))
-        {
-            // Any revision but this one: the next interval tries again, and a save still clears the copy.
-            self.autosaved = Some(self.revision.wrapping_sub(1));
-            self.autosaved_pending = None;
-            return Err(Error::Io(format!("no backup: {e}")));
+        let needs_backup = (changed || was_pending) && self.path.as_ref().is_some_and(|project| self.backed_up.as_ref() != Some(&(project.clone(), mark)));
+        if needs_backup && let Some(project) = &self.path {
+            if let Err(e) = crate::workspace::keep_backup(project, |part| std::fs::write(part, &json)) {
+                // Any revision but this one: the next interval tries again, and a save still clears the copy.
+                self.autosaved = Some(self.revision.wrapping_sub(1));
+                self.autosaved_pending = None;
+                return Err(Error::Io(format!("no backup: {e}")));
+            }
+            self.backed_up = Some((project.clone(), mark));
         }
         Ok(true)
     }

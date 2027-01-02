@@ -369,6 +369,20 @@ impl Edits {
         uids
     }
 
+    pub(crate) fn pending_snapshot(&self) -> Vec<(u64, u32, f32, u64)> {
+        self.pending.iter().map(|&(uid, c, seq)| (uid, c.id, c.value, seq)).collect()
+    }
+
+    pub(crate) fn restore(&mut self, uid: u64, id: u32, value: f32, seq: u64) {
+        if !value.is_finite() {
+            return;
+        }
+        if !self.pending.iter().any(|(u, c, _)| *u == uid && c.id == id) && self.pending.len() < self.pending.capacity() {
+            self.pending.push((uid, Change { id, at: 0, value: value.clamp(0.0, 1.0) }, seq));
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Drops edits for plugins that are no longer in `project` or whose loaded copy in `hosts`
     /// belongs to another plugin under the same uid.
     pub(crate) fn retain_active(&mut self, project: &Project, hosts: &Hosts) {

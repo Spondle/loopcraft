@@ -543,6 +543,9 @@ pub struct Session {
     /// `(revision, hosted_edits_revision)` if the last recovery copy was written while live hosted
     /// edits were still pending delivery.
     pub(crate) autosaved_pending: Option<(u64, u64)>,
+    /// `(path, mark)` of the last saved or backed-up compact project JSON for deduplicating
+    /// unchanged timed backups across repeated pending MIDI edits.
+    pub(crate) backed_up: Option<(String, (usize, u64))>,
     /// The recovery copy this session wrote, and the one it offered that waits for an answer, with the
     /// project in it.
     pub(crate) copy: Option<autosave::RecoveryCopy>,
@@ -659,6 +662,7 @@ impl Session {
             taps: Vec::new(),
             autosaved: None,
             autosaved_pending: None,
+            backed_up: None,
             copy: None,
             offered: None,
             stale_copies: Vec::new(),
@@ -740,7 +744,8 @@ impl Session {
         let renumbered = std::mem::replace(&mut self.metered, self.mixer_edits) != self.mixer_edits;
         // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
         // finished loading, which plan other delays; a device that opened at another rate).
-        let (stretched, impulses, (hosts, rate), _replaced) = loop {
+        let keep_pruned = self.scripts.running();
+        let (stretched, impulses, (hosts, rate), pruned, _replaced) = loop {
             let (basis, pos) = self.with_renderer(|r| (r.basis(), r.pos_ticks()));
             // shortcut: the loop marker ahead is looked for here, after a command; a song left to wrap
             // round by itself past its last loop marker passes the first until the next command.
@@ -764,7 +769,16 @@ impl Session {
                 if renumbered {
                     r.forget_peaks();
                 }
-                Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone()))))
+                let pruned = if keep_pruned {
+                    let hosts = r.hosts();
+                    r.pending_hosted_snapshot()
+                        .into_iter()
+                        .filter(|(uid, _, _, _)| !project.hosted().any(|h| h.uid == *uid && (hosts.get(*uid).is_none() || hosts.plays(h))))
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), pruned, (r.install(staged), r.set_bank(bank.clone()))))
             });
             if let Some(installed) = installed {
                 break installed;
@@ -772,6 +786,9 @@ impl Session {
             // (The stale staging goes here, off the renderer's lock.)
             drop(staged);
         };
+        if !pruned.is_empty() {
+            self.scripts.pruned_hosted.extend(pruned);
+        }
         if !stretched.fits(&project, &bank) || !impulses.fits(&project, &bank) || !hosts.fits(&project, rate) {
             stretch::restretch(&self.restretch, &self.renderer, project, bank);
         }
@@ -1091,6 +1108,7 @@ impl Session {
         self.dirty = false;
         // The work it replaces was saved or discarded: its recovery copy goes with it.
         self.clear_autosave();
+        self.note_backed_up();
         self.controllers.forget();
         (self.pattern, self.channel, self.insert, self.song_mode, self.loop_range) = (0, 0, 0, false, None);
         self.together.clear();

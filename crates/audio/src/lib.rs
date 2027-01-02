@@ -1636,6 +1636,16 @@ impl Renderer {
         self.hosted_edits.revision()
     }
 
+    /// Snapshot of pending live hosted edits `(uid, param_id, value, seq)` for rollback off the audio thread.
+    pub fn pending_hosted_snapshot(&self) -> Vec<(u64, u32, f32, u64)> {
+        self.hosted_edits.pending_snapshot()
+    }
+
+    /// Restores a previously pruned pending live hosted edit if no newer entry for `(uid, id)` exists.
+    pub fn restore_hosted_param(&mut self, uid: u64, id: u32, value: f32, seq: u64) {
+        self.hosted_edits.restore(uid, id, value, seq);
+    }
+
     fn touch(&mut self, channel: usize, note: Note) {
         if self.touches.len() < MAX_TOUCHES {
             self.touches.push((channel, note));

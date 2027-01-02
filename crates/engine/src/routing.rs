@@ -1723,15 +1723,21 @@ mod tests {
         knobs.execute("controller.input", &json!({"cc": 75, "value": 0.7})).unwrap();
         assert!(knobs.autosave().unwrap());
         let after_pending: Vec<String> = crate::workspace::backups().into_iter().map(|b| b.name).collect();
-        assert_eq!(after_pending.len(), existing_backups.len() + 1);
-        for name in &existing_backups {
-            assert!(after_pending.contains(name), "prior backup {name} preserved");
+        assert_eq!(after_pending, existing_backups, "unchanged JSON pending edit must not add a backup");
+        for step in 71..=85 {
+            knobs.execute("controller.input", &json!({"cc": 75, "value": step as f64 / 100.0})).unwrap();
+            assert!(knobs.autosave().unwrap());
+            let during: Vec<String> = crate::workspace::backups().into_iter().map(|b| b.name).collect();
+            assert_eq!(during, existing_backups, "repeated pending moves must not displace backups");
         }
+        knobs.execute("controller.input", &json!({"cc": 75, "value": 0.7})).unwrap();
+        assert!(knobs.autosave().unwrap());
+        assert_eq!(crate::workspace::backups().into_iter().map(|b| b.name).collect::<Vec<_>>(), existing_backups);
         for _ in 0..12 {
-            assert!(!knobs.autosave().unwrap(), "unchanged pending edit must not rotate backups");
+            assert!(!knobs.autosave().unwrap(), "unchanged pending edit must not rewrite recovery or rotate backups");
         }
         let after_repeats: Vec<String> = crate::workspace::backups().into_iter().map(|b| b.name).collect();
-        assert_eq!(after_repeats, after_pending);
+        assert_eq!(after_repeats, existing_backups);
 
         let chan_path = dir.join("knobs.loopchan");
         let mix_path = dir.join("fx.loopmix");
@@ -1751,6 +1757,7 @@ mod tests {
         knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
         knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
         assert!(knobs.autosave().unwrap(), "recovery refreshes once after disabled effect delivers");
+        assert_eq!(crate::workspace::backups().len(), existing_backups.len() + 1, "delivered state is backed up once");
         assert!(!knobs.autosave().unwrap());
         let mix_delivered = knobs.execute("mixer.saveState", &json!({"insert": 1, "path": mix_path.to_string_lossy()})).unwrap();
         assert!(mix_delivered.get("warnings").is_none());
@@ -1846,6 +1853,47 @@ mod tests {
         knobs.edit().mixer[1].effects[0].enabled = true;
         knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
         knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+
+        // Pre-existing pending edits survive a failing script that removes and rolls back the effect.
+        knobs.edit().mixer[1].effects[0].enabled = false;
+        knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        knobs.execute("controller.input", &json!({"cc": 75, "value": 0.65})).unwrap();
+        assert!(knobs.pending_hosted_uids().contains(&9302));
+        assert!(knobs.execute("script.run", &json!({"text": "mixer.removeEffect {\"insert\": 1, \"slot\": 0}\nchannel.select {\"channel\": 999}"})).is_err());
+        assert!(knobs.pending_hosted_uids().contains(&9302), "pre-existing pending edit must survive script rollback");
+        knobs.edit().mixer[1].effects[0].enabled = true;
+        knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        assert_eq!(knobs.with_renderer(|r| r.hosts().get(9302).unwrap().lock().unwrap().save()), Some(0.65_f32.to_le_bytes().to_vec()));
+
+        // Recorded hosted automation is deferred while a script runs so a failing script never
+        // writes a curve mid-script or applies it to the renderer before rolling back.
+        let knobs_target = Target::ChannelPluginParam { channel: knobs.project.channels[1].id, id: 3 };
+        knobs.edit().automation.clear();
+        knobs.execute("controller.input", &json!({"cc": 74, "value": 0.2})).unwrap();
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        assert_eq!(knobs.with_renderer(|r| r.hosts().get(9301).unwrap().lock().unwrap().save()), Some(0.2_f32.to_le_bytes().to_vec()));
+        knobs.execute("transport.mode", &json!({"song": true})).unwrap();
+        knobs.execute("options.recordAutomation", &json!({"on": true})).unwrap();
+        knobs.execute("transport.record", &json!({"on": true})).unwrap();
+        knobs.execute("transport.play", &json!({})).unwrap();
+        let mid_path = dir.join("mid-script.loopproj");
+        let fail_script = format!(
+            "controller.input {{\"cc\": 74, \"value\": 0.9}}\nfile.saveAs {{\"path\": \"{}\"}}\nchannel.select {{\"channel\": 999}}",
+            mid_path.display()
+        );
+        assert!(knobs.execute("script.run", &json!({"text": fail_script})).is_err());
+        let mid_project: Project = serde_json::from_slice(&std::fs::read(&mid_path).unwrap()).unwrap();
+        assert!(!mid_project.automation.iter().any(|a| a.target == knobs_target), "mid-script save must not include deferred hosted automation");
+        assert!(!knobs.project.automation.iter().any(|a| a.target == knobs_target));
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        assert_eq!(knobs.with_renderer(|r| r.hosts().get(9301).unwrap().lock().unwrap().save()), Some(0.2_f32.to_le_bytes().to_vec()));
+        knobs.execute("script.run", &json!({"text": "controller.input {\"cc\": 74, \"value\": 0.4}"})).unwrap();
+        let recorded = knobs.project.automation.iter().find(|a| a.target == knobs_target).expect("succeeding script flushes hosted automation");
+        assert!((recorded.points[0].value - 0.4).abs() < 1e-4, "unexpected recorded value: {:?}", recorded.points);
+        knobs.execute("transport.stop", &json!({})).unwrap();
+        knobs.execute("transport.record", &json!({"on": false})).unwrap();
+        knobs.execute("options.recordAutomation", &json!({"on": false})).unwrap();
 
         // Learning a project link for an unloaded hosted plugin dirties the session and bumps revision.
         let mut unloaded = Session::default();

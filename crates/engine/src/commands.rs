@@ -627,6 +627,7 @@ fn project_bytes(s: &Session) -> Result<Vec<u8>> {
 
 fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
     s.path = Some(path.clone());
+    s.note_backed_up();
     if s.pending_save_unsaved {
         s.dirty = true;
         s.autosaved = None;
