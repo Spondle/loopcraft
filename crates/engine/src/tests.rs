@@ -1417,6 +1417,16 @@ fn add_midi_bytes_validates_before_evicting_and_protects_open_dialog() {
     }
     assert!(target.midi_bytes("mem/active.mid").is_some());
     assert!(target.midi_bytes("mem/other-0.mid").is_none());
+
+    // Re-registering identical bytes keeps the dialog open; replacing with different bytes closes it.
+    target.add_midi_bytes("mem/active.mid", midi_bytes).unwrap();
+    assert!(target.view.midi_import.is_some());
+    let mut other = Session::default();
+    run(&mut other, "channel.add", json!({"kind": "pluck", "name": "Other"}));
+    run(&mut other, "note.add", json!({"start": 0, "len": 96, "key": 67}));
+    let (other_midi, _) = other.export_midi_bytes(&json!({"what": "pattern"})).unwrap();
+    target.add_midi_bytes("mem/active.mid", other_midi).unwrap();
+    assert!(target.view.midi_import.is_none());
 }
 
 #[test]

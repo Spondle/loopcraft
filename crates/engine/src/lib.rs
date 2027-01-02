@@ -1156,6 +1156,9 @@ impl Session {
             return Err(Error::Io(format!("{name}: a MIDI file of more than {} MB is not read", midiio::MAX_FILE >> 20)));
         }
         loopcraft_midi::read(&bytes).map_err(|e| Error::Io(format!("{name}: {e}")))?;
+        if self.midi_files.get(name).is_some_and(|existing| existing == &bytes) {
+            return Ok(());
+        }
         let active = self.view.midi_import.as_ref().map(|d| d.path.as_str()).filter(|p| *p != name).map(str::to_owned);
         let protected_bytes = active.as_deref().and_then(|p| self.midi_files.get(p)).map_or(0, Vec::len);
         if protected_bytes.saturating_add(bytes.len()) > MAX_MEMORY_MIDI_BYTES {
@@ -1180,6 +1183,9 @@ impl Session {
         }
         self.midi_order.push_back(name.to_string());
         self.midi_files.insert(name.to_string(), bytes);
+        if self.view.midi_import.as_ref().is_some_and(|d| d.path == name) {
+            self.view.midi_import = None;
+        }
         Ok(())
     }
 
