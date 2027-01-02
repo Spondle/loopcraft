@@ -618,6 +618,7 @@ pub(crate) struct FileSnapshot {
     bank: Arc<SampleBank>,
     memory_assets: std::collections::HashSet<String>,
     soundfont_bytes: std::collections::HashMap<String, Arc<[u8]>>,
+    sample_bytes: std::collections::HashMap<String, Arc<[u8]>>,
 }
 
 pub struct Session {
@@ -752,6 +753,8 @@ pub struct Session {
     memory_assets: std::collections::HashSet<String>,
     /// Original bytes for SoundFonts loaded from memory so package export preserves them.
     soundfont_bytes: std::collections::HashMap<String, Arc<[u8]>>,
+    /// Original encoded bytes for samples loaded from memory so package export preserves them.
+    sample_bytes: std::collections::HashMap<String, Arc<[u8]>>,
     /// Performance mode: on or off, the launch quantisation, the clips' launch modes, the take.
     pub perform: perform::State,
 }
@@ -846,6 +849,7 @@ impl Session {
             midi_order: std::collections::VecDeque::new(),
             memory_assets: std::collections::HashSet::new(),
             soundfont_bytes: std::collections::HashMap::new(),
+            sample_bytes: std::collections::HashMap::new(),
             perform: perform::State::default(),
         };
         s.load_samples();
@@ -1039,6 +1043,7 @@ impl Session {
     /// [`Session::add_sample`] with the frames marked in the audio (a WAV file's cue points),
     /// where a Slicer in Markers mode cuts it.
     pub fn add_marked_sample(&mut self, name: &str, buf: AudioBuffer, mut markers: Vec<usize>) {
+        self.sample_bytes.remove(name);
         let bank = Arc::make_mut(&mut self.bank);
         // The Slicer cuts at the transients: they are found here, once, not while notes play.
         bank.onsets.insert(name.to_string(), loopcraft_dsp::onsets(&buf).into());
@@ -1092,6 +1097,19 @@ impl Session {
         self.soundfont_bytes.get(name)
     }
 
+    /// Registers decoded audio and markers together with its original encoded bytes so package
+    /// export preserves them without re-encoding to float WAV.
+    pub(crate) fn add_marked_sample_bytes(&mut self, name: &str, buf: AudioBuffer, markers: Vec<usize>, bytes: Arc<[u8]>) {
+        self.add_marked_sample(name, buf, markers);
+        self.sample_bytes.insert(name.to_string(), bytes);
+        self.mark_memory_asset(name);
+    }
+
+    /// Original encoded bytes retained for an in-memory sample loaded under `name`.
+    pub(crate) fn sample_bytes(&self, name: &str) -> Option<&Arc<[u8]>> {
+        self.sample_bytes.get(name)
+    }
+
     /// Advances all change-tracking revisions after a direct project replacement without marking
     /// the newly opened project dirty.
     pub(crate) fn finish_project_open(&mut self) {
@@ -1122,9 +1140,9 @@ impl Session {
         }
         let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         let markers = loopcraft_audiofile::wav_markers(&bytes);
+        let raw: Arc<[u8]> = Arc::from(bytes.as_slice());
         let buf = loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| Error::Io(format!("{name}: {e}")))?;
-        self.add_marked_sample(&key, buf, markers);
-        self.mark_memory_asset(&key);
+        self.add_marked_sample_bytes(&key, buf, markers, raw);
         self.sync();
         Ok(key)
     }
@@ -1189,10 +1207,14 @@ impl Session {
         Ok(())
     }
 
-    /// Removes any in-memory MIDI bytes registered under `name`.
+    /// Removes any in-memory MIDI bytes registered under `name`, closing an open MIDI import dialog
+    /// backed by that file so it cannot fall back to a different file at the same path on disk.
     pub fn forget_midi_bytes(&mut self, name: &str) {
-        self.midi_files.remove(name);
+        let removed = self.midi_files.remove(name).is_some();
         self.midi_order.retain(|existing| existing != name);
+        if removed && self.view.midi_import.as_ref().is_some_and(|d| d.path == name) {
+            self.view.midi_import = None;
+        }
     }
 
     pub(crate) fn midi_bytes(&self, name: &str) -> Option<&[u8]> {
@@ -1268,6 +1290,7 @@ impl Session {
         for path in paths {
             self.memory_assets.remove(path);
             self.soundfont_bytes.remove(path);
+            self.sample_bytes.remove(path);
         }
         if !paths.iter().any(|path| self.has_loaded(path)) {
             return;
@@ -1286,12 +1309,17 @@ impl Session {
 
     /// Snapshots the loaded bank and in-memory asset metadata so script rollback restores them together.
     pub(crate) fn snapshot_files(&self) -> FileSnapshot {
-        FileSnapshot { bank: self.bank.clone(), memory_assets: self.memory_assets.clone(), soundfont_bytes: self.soundfont_bytes.clone() }
+        FileSnapshot {
+            bank: self.bank.clone(),
+            memory_assets: self.memory_assets.clone(),
+            soundfont_bytes: self.soundfont_bytes.clone(),
+            sample_bytes: self.sample_bytes.clone(),
+        }
     }
 
     /// Puts back the files loaded at an earlier time, `snapshot` then, if the project or its
     /// undo/redo history plays one that was forgotten or replaced since, along with its in-memory
-    /// asset metadata and SoundFont bytes.
+    /// asset metadata and original bytes.
     pub(crate) fn restore_files(&mut self, snapshot: FileSnapshot) {
         let mut changed = Vec::new();
         let all_projects =
@@ -1307,6 +1335,7 @@ impl Session {
             self.bank = snapshot.bank;
             self.memory_assets = snapshot.memory_assets;
             self.soundfont_bytes = snapshot.soundfont_bytes;
+            self.sample_bytes = snapshot.sample_bytes;
             for path in changed {
                 *self.sample_revisions.entry(path).or_default() += 1;
             }
@@ -1320,6 +1349,9 @@ impl Session {
             }
             if let Some(bytes) = snapshot.soundfont_bytes.get(path) {
                 self.soundfont_bytes.entry(path.clone()).or_insert_with(|| bytes.clone());
+            }
+            if let Some(bytes) = snapshot.sample_bytes.get(path) {
+                self.sample_bytes.entry(path.clone()).or_insert_with(|| bytes.clone());
             }
         }
     }

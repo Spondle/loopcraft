@@ -529,6 +529,8 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
             let mut from_memory = |unread: String| {
                 if is_font {
                     s.soundfont_bytes(sample).map(|bytes| bytes.to_vec()).ok_or(unread)
+                } else if let Some(bytes) = s.sample_bytes(sample) {
+                    Ok(bytes.to_vec())
                 } else {
                     if !file.to_ascii_lowercase().ends_with(".wav") {
                         file += ".wav";

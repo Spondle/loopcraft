@@ -1419,13 +1419,20 @@ fn add_midi_bytes_validates_before_evicting_and_protects_open_dialog() {
     assert!(target.midi_bytes("mem/other-0.mid").is_none());
 
     // Re-registering identical bytes keeps the dialog open; replacing with different bytes closes it.
-    target.add_midi_bytes("mem/active.mid", midi_bytes).unwrap();
+    target.add_midi_bytes("mem/active.mid", midi_bytes.clone()).unwrap();
     assert!(target.view.midi_import.is_some());
     let mut other = Session::default();
     run(&mut other, "channel.add", json!({"kind": "pluck", "name": "Other"}));
     run(&mut other, "note.add", json!({"start": 0, "len": 96, "key": 67}));
     let (other_midi, _) = other.export_midi_bytes(&json!({"what": "pattern"})).unwrap();
     target.add_midi_bytes("mem/active.mid", other_midi).unwrap();
+    assert!(target.view.midi_import.is_none());
+
+    // Forgetting the cached bytes backing an open dialog closes it so it cannot fall back to disk.
+    target.add_midi_bytes("mem/active.mid", midi_bytes).unwrap();
+    run(&mut target, "view.midiImport", json!({"path": "mem/active.mid"}));
+    assert!(target.view.midi_import.is_some());
+    target.forget_midi_bytes("mem/active.mid");
     assert!(target.view.midi_import.is_none());
 }
 
@@ -1517,4 +1524,23 @@ fn distinct_byte_imports_keep_own_audio_and_plain_saves_warn() {
     assert!(save_as_warnings.iter().any(|w| w.contains(&key_a) && w.contains("zipped loop package")), "{save_as_warnings:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_sample_bytes_retains_encoded_bytes_and_clears_on_replacement() {
+    let buf = loopcraft_dsp::AudioBuffer { sample_rate: 44100, channels: vec![vec![0.25; 128]] };
+    let wav = loopcraft_audiofile::encode_wav(&buf, loopcraft_audiofile::WavFormat::Pcm16);
+
+    let mut s = Session::default();
+    let key = s.load_sample_bytes("clip.wav", wav.clone()).unwrap();
+    run(&mut s, "file.importSample", json!({"path": key}));
+    assert_eq!(s.sample_bytes(&key).map(|b| b.as_ref()), Some(wav.as_slice()));
+
+    let snap = s.snapshot_files();
+    let replacement = loopcraft_dsp::AudioBuffer { sample_rate: 44100, channels: vec![vec![-0.5; 64]] };
+    s.add_sample(&key, replacement);
+    assert!(s.sample_bytes(&key).is_none(), "replacing audio must clear stale encoded bytes");
+
+    s.restore_files(snap);
+    assert_eq!(s.sample_bytes(&key).map(|b| b.as_ref()), Some(wav.as_slice()));
 }
