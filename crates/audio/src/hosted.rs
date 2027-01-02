@@ -218,6 +218,113 @@ impl Sent {
     }
 }
 
+/// Most live hosted-plugin parameter changes kept before the plugins take them (and most handed
+/// to one plugin in a single block, matching the plugin host's buffer).
+const MAX_EDITS: usize = 512;
+
+/// One-shot live parameter changes (from MIDI controller links) waiting for each installed plugin's
+/// next processed block, with a reusable buffer for merging them with [`Sent`]. Room is made up
+/// front so the audio thread never allocates.
+pub(crate) struct Edits {
+    pending: Vec<(u64, Change)>,
+    batch: Vec<Change>,
+}
+
+impl Default for Edits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Edits {
+    pub(crate) fn new() -> Self {
+        Edits { pending: Vec::with_capacity(MAX_EDITS), batch: Vec::with_capacity(MAX_EDITS) }
+    }
+
+    /// Notes the latest value (0–1) for parameter `id` of plugin `uid`; replaces an earlier
+    /// undelivered change for the same parameter so sweeps never lose their final position.
+    pub(crate) fn set(&mut self, uid: u64, id: u32, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let change = Change { id, at: 0, value: value.clamp(0.0, 1.0) };
+        if let Some((_, existing)) = self.pending.iter_mut().find(|(u, c)| *u == uid && c.id == id) {
+            *existing = change;
+        } else if self.pending.len() < self.pending.capacity() {
+            self.pending.push((uid, change));
+        }
+    }
+
+    /// Returns the changes for `uid` in this block: `sent` alone when no live edit waits for `uid`,
+    /// otherwise `sent` followed by the pending live edits (which are cleared as they are taken).
+    pub(crate) fn take_for<'a>(&'a mut self, uid: u64, sent: &'a [Change]) -> &'a [Change] {
+        if !self.pending.iter().any(|(u, _)| *u == uid) {
+            return sent;
+        }
+        self.batch.clear();
+        let cap = self.batch.capacity();
+        self.batch.extend(sent.iter().take(cap).copied());
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending.get(i).is_some_and(|(u, _)| *u == uid) {
+                let (_, change) = self.pending.remove(i);
+                if self.batch.len() < cap {
+                    self.batch.push(change);
+                } else if let Some(slot) = self.batch.iter_mut().find(|c| c.id == change.id) {
+                    *slot = change;
+                } else if let Some(last) = self.batch.last_mut() {
+                    *last = change;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        &self.batch
+    }
+
+    /// Drops edits for plugins that are no longer in `project` or whose loaded copy in `hosts`
+    /// belongs to another plugin under the same uid.
+    pub(crate) fn retain_active(&mut self, project: &Project, hosts: &Hosts) {
+        self.pending.retain(|(uid, _)| {
+            let entry = project
+                .channels
+                .iter()
+                .filter_map(|ch| ch.plugin.hosted.as_deref())
+                .chain(project.mixer.iter().flat_map(|ins| &ins.effects).filter_map(|slot| slot.plugin.hosted.as_deref()))
+                .find(|h| h.uid == *uid);
+            entry.is_some_and(|h| hosts.get(*uid).is_none() || hosts.plays(h))
+        });
+    }
+
+    pub(crate) fn held(&self) -> usize {
+        self.pending.capacity() + self.batch.capacity()
+    }
+}
+
+/// Automation changes and optional live MIDI edits for one block of [`crate::fx::FxChain`].
+pub(crate) struct BlockChanges<'a> {
+    sent: &'a Sent,
+    edits: Option<&'a mut Edits>,
+}
+
+impl<'a> BlockChanges<'a> {
+    pub(crate) fn sent(sent: &'a Sent) -> Self {
+        Self { sent, edits: None }
+    }
+
+    pub(crate) fn with_edits(sent: &'a Sent, edits: &'a mut Edits) -> Self {
+        Self { sent, edits: Some(edits) }
+    }
+
+    pub(crate) fn take_for(&mut self, uid: u64) -> &[Change] {
+        let sent = self.sent.of(uid);
+        match self.edits.as_deref_mut() {
+            Some(edits) => edits.take_for(uid, sent),
+            None => sent,
+        }
+    }
+}
+
 /// Reads a copy's state off its lock ([`Plugin::saver`]).
 pub type Saver = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 

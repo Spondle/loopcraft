@@ -428,6 +428,23 @@ impl FxChain {
         tempo: f32,
         song: Song,
     ) -> bool {
+        self.process_at_with_edits(effects, l, r, key, impulses, hosts, crate::hosted::BlockChanges::sent(sent), transports, sr, tempo, song)
+    }
+
+    pub(crate) fn process_at_with_edits(
+        &mut self,
+        effects: &[EffectSlot],
+        l: &mut [f32],
+        r: &mut [f32],
+        key: &[Vec<f32>; 2],
+        impulses: &Impulses,
+        hosts: &Hosts,
+        mut hosted_changes: crate::hosted::BlockChanges<'_>,
+        transports: &[(usize, crate::hosted::Transport)],
+        sr: f32,
+        tempo: f32,
+        song: Song,
+    ) -> bool {
         let made = self.sync(effects, sr);
         // Whether the sidechain bus is nothing at all: asked at most once a block.
         let mut bus = None;
@@ -471,11 +488,12 @@ impl FxChain {
                     // One that is not loaded, or that its editor holds this block, passes the sound through.
                     let shared = slot.plugin.hosted.as_deref().and_then(|h| hosts.get(h.uid));
                     let Some(Ok(mut plugin)) = shared.map(|shared| shared.try_lock()) else { continue };
-                    // What automation sends it, for the block it processes now.
+                    // What automation and live MIDI links send it, for the block it processes now.
                     // (Only for the plugin they were meant for, as for an instrument.)
-                    let sent = slot.plugin.hosted.as_deref().filter(|h| hosts.plays(h)).map_or(&[][..], |h| sent.of(h.uid));
-                    if !sent.is_empty() {
-                        plugin.automate(sent);
+                    let hosted = slot.plugin.hosted.as_deref().filter(|h| hosts.plays(h));
+                    let changes = hosted.map_or(&[][..], |h| hosted_changes.take_for(h.uid));
+                    if !changes.is_empty() {
+                        plugin.automate(changes);
                     }
                     if mix < 1.0 {
                         for (keep, side) in dry.iter_mut().zip([&*l, &*r]) {

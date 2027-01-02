@@ -1486,3 +1486,82 @@ fn the_copy_of_the_plugin_a_uid_named_before_does_not_store_its_state_in_the_new
     assert_eq!(r.hosts().store(&mut stored), 0);
     assert_eq!(stored.channels[0].plugin.hosted.as_ref().unwrap().state_bytes(), vec![9], "the new one keeps its own state");
 }
+
+#[test]
+fn live_hosted_param_edits_deliver_once_while_stopped_coalesce_and_merge_with_curves() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip};
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("knobs", 140), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("knobs", 141), false), ..EffectSlot::default() });
+    let channel = p.channels[0].id;
+    p.automation.push(AutomationClip {
+        target: Target::ChannelPluginParam { channel, id: 4 },
+        points: vec![AutoPoint::at(0, 0.25), AutoPoint::at(768, 0.25)],
+        ..AutomationClip::default()
+    });
+    p.clips.push(Clip {
+        track: 0,
+        start: 0,
+        len: 768,
+        offset: 0,
+        source: ClipSource::Automation { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let mut out = vec![0.0; 2 * 256];
+    let change = |id: u32, value: f32| hosted::Change { id, at: 0, value };
+
+    // Rapid sweeps while stopped coalesce to the latest finite value (clamped to 0–1) and deliver once.
+    r.set_hosted_param(140, 4, 0.2);
+    r.set_hosted_param(140, 4, f32::NAN);
+    r.set_hosted_param(140, 4, 1.5);
+    r.set_hosted_param(141, 5, 0.6);
+    r.render(&mut out);
+    assert_eq!(turned(140), vec![vec![change(4, 1.0)]]);
+    assert_eq!(turned(141), vec![vec![change(5, 0.6)]]);
+    // Next block sends nothing more, so turning a knob inside the plugin's own editor sticks.
+    r.render(&mut out);
+    assert!(turned(140).is_empty() && turned(141).is_empty());
+
+    // While playing, a live edit merges after the curve in the same automate call.
+    r.mode = PlayMode::Song;
+    r.play();
+    r.set_hosted_param(140, 4, 0.8);
+    r.render(&mut out);
+    assert_eq!(turned(140), vec![vec![change(4, 0.25), change(4, 0.8)]]);
+
+    // Held plugin lock defers the edit until the lock is released.
+    let shared = r.hosts().get(140).unwrap().clone();
+    let guard = shared.lock().unwrap();
+    r.set_hosted_param(140, 6, 0.4);
+    r.render(&mut out);
+    drop(guard);
+    assert!(turned(140).is_empty(), "a locked copy receives nothing this block");
+    r.render(&mut out);
+    assert_eq!(turned(140), vec![vec![change(4, 0.25), change(6, 0.4)]]);
+}
+
+#[test]
+fn stale_live_hosted_param_edits_are_dropped_when_a_plugin_is_replaced_or_removed() {
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("knobs", 142), true);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    r.set_hosted_param(142, 4, 0.7);
+    let new = Entry { path: "other.clap".into(), ..entry("knobs", 142) };
+    p.channels[0].plugin = Plugin::of_hosted(new.clone(), true);
+    r.set_project(Arc::new(p.clone()));
+    let hosts = r.hosts();
+    drop(r.set_hosts(Arc::new(Hosts::build(&p, 8000.0, &hosts))));
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    assert!(turned(142).is_empty(), "an edit for the previous plugin never reaches the replacement");
+
+    // Removing the hosted plugin also drops queued edits.
+    r.set_hosted_param(142, 4, 0.9);
+    p.channels[0].plugin = Plugin::new(PluginKind::TripleOsc);
+    r.set_project(Arc::new(p));
+    r.render(&mut out);
+    assert!(turned(142).is_empty());
+}
