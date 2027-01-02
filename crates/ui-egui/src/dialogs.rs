@@ -1168,6 +1168,10 @@ impl StackDialog for AskDialog {
 }
 
 #[cfg(test)]
+#[path = "../../audiofile/src/sf2_fixture.rs"]
+mod sf2_fixture;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -1518,10 +1522,10 @@ mod tests {
         let ch = rig.app().session.channel;
         let orig_sample = rig.app().session.project.channels[ch].plugin.sample.clone();
 
-        rig.files().queue(Picked::Contents(vec![("gm.sf2".into(), b"RIFF".to_vec())]));
+        rig.files().queue(Picked::Contents(vec![("gm.sf2".into(), sf2_fixture::tiny())]));
         rig.h.state_mut().pick(FileDialog::ImportAudio, Then::Run("channel.sample", json!({"channel": ch}), None));
         rig.frames(3);
-        assert!(rig.app().status.contains("SoundFont"), "{}", rig.app().status);
+        assert!(rig.app().status.contains("cannot load a SoundFont"), "{}", rig.app().status);
         assert_eq!(rig.app().session.project.channels[ch].plugin.sample, orig_sample);
         assert!(rig.app().session.sample(&orig_sample).is_some());
     }
