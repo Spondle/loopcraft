@@ -674,6 +674,9 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
     let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
     let mut project = Project::from_json(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
     drop(json);
+    // Sanitise before collecting references so truncated entries (such as excess Drum Pads) are
+    // neither decoded nor onset-scanned, and keep these repair warnings for the caller.
+    let mut sanitise_warnings = project.sanitise();
 
     let (mut audio_refs, mut font_refs) = (BTreeSet::new(), BTreeSet::new());
     for plugin in project.plugins() {
@@ -753,7 +756,9 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
         }
     }
 
-    let mut warnings = s.replace_project(project, None)?;
+    let replace_warnings = s.replace_project(project, None)?;
+    sanitise_warnings.extend(replace_warnings);
+    let mut warnings = sanitise_warnings;
     // Keep the specific in-memory decode/parse warning rather than a redundant missing-path error.
     let unloaded_suffix = format!(": {}", crate::UNLOADED_MEMORY_ASSET);
     warnings.retain(|w| w.strip_suffix(&unloaded_suffix).is_none_or(|key| !failed_entries.contains(key)));
@@ -2560,5 +2565,30 @@ mod tests {
         let wav_path = reopened.project.channels[n - 1].plugin.sample.clone();
         assert!(reopened.soundfont(&sf_path).is_some());
         assert!(reopened.sample(&wav_path).is_some());
+    }
+
+    #[test]
+    fn memory_zip_sanitises_before_decoding_excess_drum_pads() {
+        let mut project = Project::default();
+        let mut pads = Plugin::new(PluginKind::DrumPads);
+        let pad_names: Vec<String> = (0..20).map(|i| format!("samples/pad{i}.wav")).collect();
+        pads.samples = pad_names.clone();
+        project.channels.push(Channel { plugin: pads, ..Channel::default() });
+        let json = serde_json::to_vec(&project).unwrap();
+        let wav = encode_wav(&tone(200.0), WavFormat::Pcm16);
+        let mut entries: Vec<(&str, &[u8])> = vec![(PROJECT_ENTRY, json.as_slice())];
+        for name in &pad_names {
+            entries.push((name.as_str(), wav.as_slice()));
+        }
+        let archive = zip::write(&entries).unwrap();
+
+        let mut s = Session::default();
+        let out = s.open_zip_bytes("pads20.zip", &archive).unwrap();
+        assert_eq!(out["samples"], 16, "{out}");
+        let warnings: Vec<&str> = out["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings.iter().any(|w| w.contains("a pad file that belongs to no pad was dropped")), "{warnings:?}");
+        let kept = &s.project.channels.last().unwrap().plugin.samples;
+        assert_eq!(kept.len(), 16);
+        assert!(kept.iter().all(|path| s.sample(path).is_some()));
     }
 }
