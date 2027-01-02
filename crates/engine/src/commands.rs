@@ -630,6 +630,7 @@ fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
     if s.pending_save_unsaved {
         s.dirty = true;
         s.autosaved = None;
+        s.autosaved_pending = None;
     } else {
         s.dirty = false;
         s.clear_autosave();

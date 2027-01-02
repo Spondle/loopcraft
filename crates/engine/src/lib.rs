@@ -540,6 +540,9 @@ pub struct Session {
     pub(crate) taps: Vec<f64>,
     /// The revision the recovery copy holds.
     pub(crate) autosaved: Option<u64>,
+    /// `(revision, hosted_edits_revision)` if the last recovery copy was written while live hosted
+    /// edits were still pending delivery.
+    pub(crate) autosaved_pending: Option<(u64, u64)>,
     /// The recovery copy this session wrote, and the one it offered that waits for an answer, with the
     /// project in it.
     pub(crate) copy: Option<autosave::RecoveryCopy>,
@@ -655,6 +658,7 @@ impl Session {
             last_drag: None,
             taps: Vec::new(),
             autosaved: None,
+            autosaved_pending: None,
             copy: None,
             offered: None,
             stale_copies: Vec::new(),
@@ -1374,7 +1378,7 @@ impl Session {
         // saves start from it.
         let mut unstored = self.project.clone();
         let is_save = commands::saves(self, id, params);
-        let pending_hosted = if is_save { self.with_renderer(|r| r.pending_hosted_uids()) } else { Vec::new() };
+        let pending_hosted = if is_save { self.pending_hosted_uids() } else { Vec::new() };
         self.pending_save_unsaved = !pending_hosted.is_empty();
         let too_large = if is_save { hosting::store_states(self) } else { Vec::new() };
         let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
@@ -1506,6 +1510,17 @@ impl Session {
             .chain(std::mem::take(&mut self.unkept))
             .collect();
         result.map(|value| with_warnings(value, failed))
+    }
+
+    /// Plugin uids with undelivered live MIDI edits in either the renderer or the running script.
+    pub(crate) fn pending_hosted_uids(&self) -> Vec<u64> {
+        let mut uids = self.with_renderer(|r| r.pending_hosted_uids());
+        for &(uid, _, _) in &self.scripts.hosted_outbox {
+            if !uids.contains(&uid) {
+                uids.push(uid);
+            }
+        }
+        uids
     }
 
     /// The engine half of the control protocol (`engine.execute`, `engine.actWithin`,

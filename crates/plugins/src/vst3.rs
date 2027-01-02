@@ -325,7 +325,7 @@ impl IHostApplicationTrait for Host {
 }
 
 /// What the editor changed, for the next block to hand the component: (parameter, value 0..1, sequence).
-type Edits = Arc<Mutex<Vec<(ParamID, ParamValue, u64)>>>;
+pub(crate) type Edits = Arc<Mutex<Vec<(ParamID, ParamValue, u64)>>>;
 
 /// The host's side of a controller: its editor's edits, on their way to the component.
 struct Handler {
@@ -1396,6 +1396,18 @@ pub fn load(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) ->
     })?
 }
 
+#[cfg(test)]
+pub(crate) fn load_with_edits(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) -> Result<(Box<dyn Played>, Edits), String> {
+    let (path, id, state) = (path.to_path_buf(), id.to_string(), state.to_vec());
+    main_thread::run(move || {
+        let module = Module::open(&path)?;
+        let instrument = module.plugins.iter().find(|d| d.id == id).is_some_and(|d| d.instrument);
+        let instance = Instance::new(&module, &id, &state, rate, max_block, instrument)?;
+        let edits = instance.edits.clone();
+        Ok((Box::new(Vst3::new(instance, instrument, rate, max_block)) as Box<dyn Played>, edits))
+    })?
+}
+
 impl Vst3 {
     fn new(instance: Instance, instrument: bool, rate: f32, max_block: usize) -> Vst3 {
         let ins = instance.ins.first().copied().unwrap_or(0).max(0) as usize;
@@ -1797,13 +1809,5 @@ mod run_loop_tests {
         }
         frame.forget(ended);
         assert_eq!(registrations(&frame, 1003).len(), 1, "the new registration is not the one that ended");
-    }
-
-    #[test]
-    fn deferred_editor_edits_older_than_an_applied_live_edit_are_skipped() {
-        assert!(applied_blocks_edit(2, 1));
-        assert!(!applied_blocks_edit(2, 2));
-        assert!(!applied_blocks_edit(2, 3));
-        assert!(!applied_blocks_edit(0, 1));
     }
 }

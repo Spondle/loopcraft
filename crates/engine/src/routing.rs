@@ -693,11 +693,22 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = index(p, "insert", s.insert)?;
     let mut state = Insert::default();
-    let (src, unkept) = copied(s, i, "file")?;
+    let pending = s.pending_hosted_uids();
+    let effect_uids: Vec<u64> = s
+        .project
+        .mixer
+        .get(i)
+        .into_iter()
+        .flat_map(|insert| insert.effects.iter())
+        .filter_map(|fx| fx.plugin.hosted.as_deref().map(|h| h.uid))
+        .filter(|u| pending.contains(u))
+        .collect();
+    let (src, mut warnings) = copied(s, i, "file")?;
+    warnings.extend(crate::hosting::pending_edit_warnings(&s.project, &effect_uids));
     adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
     s.destination(&path)?.write(&json)?;
-    Ok(crate::with_warnings(json!({"path": path}), unkept))
+    Ok(crate::with_warnings(json!({"path": path}), warnings))
 }
 
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1563,15 +1574,31 @@ mod tests {
     fn a_curve_on_an_installed_plugins_parameter_is_checked_against_the_sessions_own_copy() {
         use loopcraft_audio::hosted::{self, Loader, Note, Param, Transport};
         use loopcraft_project::Hosted;
-        /// `knobs` lists Cutoff (3) and a Meter automation cannot drive (8); `silent` lists none.
+        /// `knobs` and `fx` list Cutoff (3) and a Meter automation cannot drive (8); `silent` lists none.
         /// Their default, 1 of 0..4, is half way along their own 0..1 (its units are its square, four times over).
-        struct Stand(bool);
+        struct Stand {
+            lists: bool,
+            pending: Option<f32>,
+            applied: f32,
+        }
         impl hosted::Plugin for Stand {
-            fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+            fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {
+                if let Some(value) = self.pending.take() {
+                    self.applied = value;
+                }
+            }
             fn params(&self) -> Vec<Param> {
                 let param =
                     |id, name: &str, automatable| Param { id, name: name.into(), min: 0.0, max: 4.0, default: 1.0, normal_default: 0.5, steps: 0, automatable };
-                if self.0 { vec![param(3, "Cutoff", true), param(8, "Meter", false)] } else { Vec::new() }
+                if self.lists { vec![param(3, "Cutoff", true), param(8, "Meter", false)] } else { Vec::new() }
+            }
+            fn automate(&mut self, changes: &[hosted::Change]) {
+                if let Some(value) = changes.iter().rfind(|c| c.id == 3).map(|c| c.value) {
+                    self.pending = Some(value);
+                }
+            }
+            fn save(&mut self) -> Option<Vec<u8>> {
+                Some(self.applied.to_le_bytes().to_vec())
             }
         }
         struct Loads;
@@ -1579,8 +1606,8 @@ mod tests {
             fn load(&self, entry: &Hosted, _: &[u8], _: f32, _: usize) -> std::result::Result<Box<dyn hosted::Plugin>, String> {
                 // Only these: every other plugin of the engine's tests still fails to load.
                 match entry.id.as_str() {
-                    "knobs" => Ok(Box::new(Stand(true))),
-                    "silent" => Ok(Box::new(Stand(false))),
+                    "knobs" | "fx" => Ok(Box::new(Stand { lists: true, pending: None, applied: 0.5 })),
+                    "silent" => Ok(Box::new(Stand { lists: false, pending: None, applied: 0.5 })),
                     other => Err(format!("no plugin {other}")),
                 }
             }
@@ -1632,11 +1659,15 @@ mod tests {
         knobs.execute("options.midiRemote", &json!({"on": true})).unwrap();
         assert!(knobs.autosave().unwrap());
         assert_eq!(knobs.autosaved, Some(knobs.revision));
+        let rev_before_move = knobs.revision;
         let out = knobs.execute("controller.input", &json!({"cc": 74, "value": 0.6})).unwrap();
         assert_eq!(out["linked"], json!(true));
+        assert!(knobs.revision > rev_before_move, "accepted hosted MIDI move counts as new unsaved work");
         assert!(knobs.autosaved.is_none());
-        let _ = knobs.autosave().unwrap();
-        assert!(knobs.autosaved.is_none(), "recovery stays stale until the queued edit is delivered");
+        assert!(knobs.autosave().unwrap());
+        assert_eq!(knobs.autosaved, Some(knobs.revision));
+        assert!(knobs.autosaved_pending.is_some(), "recovery tracks pending hosted edits");
+        assert!(!knobs.autosave().unwrap(), "unchanged pending edit does not rewrite recovery or rotate backups");
         let zip = knobs.execute("file.exportZip", &json!({"path": dir.join("song.zip").to_string_lossy()})).unwrap();
         assert!(zip["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|s| s.contains("pending MIDI controller edit")))));
         assert!(knobs.dirty, "exportZip preserves dirty state");
@@ -1647,11 +1678,118 @@ mod tests {
         assert!(saved["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|s| s.contains("pending MIDI controller edit")))));
         assert!(knobs.dirty, "save keeps dirty while an edit has not reached its plugin");
         knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
-        assert!(knobs.autosave().unwrap());
+        assert!(knobs.autosave().unwrap(), "recovery refreshes once when pending edit is delivered");
         assert_eq!(knobs.autosaved, Some(knobs.revision));
+        assert!(knobs.autosaved_pending.is_none());
+        assert!(!knobs.autosave().unwrap());
         let saved = knobs.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
         assert!(saved.get("warnings").is_none());
         assert!(!knobs.dirty);
+
+        // Two distinct existing backups survive repeated autosaves while a disabled linked effect
+        // holds a pending edit; channel.saveState and mixer.saveState isolate their warnings.
+        knobs.edit().mixer[1].effects.push(EffectSlot {
+            plugin: Plugin::of_hosted(Hosted { id: "fx".into(), name: "fx".into(), uid: 9302, ..Hosted::default() }, false),
+            enabled: false,
+            mix: 1.0,
+            smart_disable: false,
+            ..EffectSlot::default()
+        });
+        knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        for _ in 0..500 {
+            if knobs.with_renderer(|r| r.hosts().get(9302).is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let fx_target = json!({"type": "effect-plugin-param", "insert": 1, "slot": 0, "id": 3});
+        knobs.execute("controller.link", &json!({"target": fx_target, "cc": 75})).unwrap();
+        knobs.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+        for tempo in [121.0, 122.0] {
+            knobs.execute("transport.tempo", &json!({"bpm": tempo})).unwrap();
+            assert!(knobs.autosave().unwrap());
+        }
+        let existing_backups: Vec<String> = crate::workspace::backups().into_iter().map(|b| b.name).collect();
+        assert!(existing_backups.len() >= 2, "need at least two prior backups: {existing_backups:?}");
+        knobs.execute("controller.input", &json!({"cc": 75, "value": 0.7})).unwrap();
+        assert!(knobs.autosave().unwrap());
+        let after_pending: Vec<String> = crate::workspace::backups().into_iter().map(|b| b.name).collect();
+        assert_eq!(after_pending.len(), existing_backups.len() + 1);
+        for name in &existing_backups {
+            assert!(after_pending.contains(name), "prior backup {name} preserved");
+        }
+        for _ in 0..12 {
+            assert!(!knobs.autosave().unwrap(), "unchanged pending edit must not rotate backups");
+        }
+        let after_repeats: Vec<String> = crate::workspace::backups().into_iter().map(|b| b.name).collect();
+        assert_eq!(after_repeats, after_pending);
+
+        let chan_path = dir.join("knobs.loopchan");
+        let mix_path = dir.join("fx.loopmix");
+        let chan_saved = knobs.execute("channel.saveState", &json!({"channel": 1, "path": chan_path.to_string_lossy()})).unwrap();
+        assert!(chan_saved.get("warnings").is_none(), "unrelated channel saveState must not warn for fx: {chan_saved}");
+        let mix_pending = knobs.execute("mixer.saveState", &json!({"insert": 1, "path": mix_path.to_string_lossy()})).unwrap();
+        assert!(
+            mix_pending["warnings"]
+                .as_array()
+                .is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|m| m.starts_with("fx: pending MIDI controller edit"))),
+            "mixer saveState warns only for fx: {mix_pending}"
+        );
+        let pending_insert: Insert = serde_json::from_slice(&std::fs::read(&mix_path).unwrap()).unwrap();
+        let pending_fx_state = pending_insert.effects[0].plugin.hosted.as_ref().unwrap().state.clone();
+
+        knobs.edit().mixer[1].effects[0].enabled = true;
+        knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        assert!(knobs.autosave().unwrap(), "recovery refreshes once after disabled effect delivers");
+        assert!(!knobs.autosave().unwrap());
+        let mix_delivered = knobs.execute("mixer.saveState", &json!({"insert": 1, "path": mix_path.to_string_lossy()})).unwrap();
+        assert!(mix_delivered.get("warnings").is_none());
+        let delivered_insert: Insert = serde_json::from_slice(&std::fs::read(&mix_path).unwrap()).unwrap();
+        let delivered_fx_state = delivered_insert.effects[0].plugin.hosted.as_ref().unwrap().state.clone();
+        assert_ne!(delivered_fx_state, pending_fx_state, "delivered mixer state stores the updated parameter");
+        assert_eq!(knobs.with_renderer(|r| r.hosts().get(9302).unwrap().lock().unwrap().save()), Some(0.7_f32.to_le_bytes().to_vec()));
+
+        // A pending edit on the channel warns on channel.saveState until delivered.
+        knobs.execute("controller.input", &json!({"cc": 74, "value": 0.2})).unwrap();
+        let chan_pending = knobs.execute("channel.saveState", &json!({"channel": 1, "path": chan_path.to_string_lossy()})).unwrap();
+        assert!(
+            chan_pending["warnings"]
+                .as_array()
+                .is_some_and(|w| w.len() == 1 && w[0].as_str().is_some_and(|m| m.starts_with("knobs: pending MIDI controller edit"))),
+            "channel saveState warns for pending knobs edit: {chan_pending}"
+        );
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        let chan_delivered = knobs.execute("channel.saveState", &json!({"channel": 1, "path": chan_path.to_string_lossy()})).unwrap();
+        assert!(chan_delivered.get("warnings").is_none());
+        assert_eq!(knobs.with_renderer(|r| r.hosts().get(9301).unwrap().lock().unwrap().save()), Some(0.2_f32.to_le_bytes().to_vec()));
+
+        // A failed script must not apply queued hosted MIDI edits; a succeeding script flushes them.
+        assert!(knobs.execute("script.run", &json!({"text": "controller.input {\"cc\": 74, \"value\": 0.9}\nchannel.select {\"channel\": 999}"}),).is_err());
+        assert!(knobs.pending_hosted_uids().is_empty(), "failed script drops queued hosted edits");
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        assert_eq!(knobs.with_renderer(|r| r.hosts().get(9301).unwrap().lock().unwrap().save()), Some(0.2_f32.to_le_bytes().to_vec()));
+        knobs.execute("script.run", &json!({"text": "controller.input {\"cc\": 74, \"value\": 0.4}"})).unwrap();
+        assert!(knobs.with_renderer(|r| r.has_pending_hosted_edits()));
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        assert_eq!(knobs.with_renderer(|r| r.hosts().get(9301).unwrap().lock().unwrap().save()), Some(0.4_f32.to_le_bytes().to_vec()));
+
+        // Learning a project link for an unloaded hosted plugin dirties the session and bumps revision.
+        let mut unloaded = Session::default();
+        unloaded.edit().channels[1].plugin = Plugin::of_hosted(Hosted { id: "missing".into(), name: "missing".into(), uid: 9399, ..Hosted::default() }, true);
+        unloaded.dirty = false;
+        unloaded.autosaved = Some(unloaded.revision);
+        unloaded.execute("options.midiRemote", &json!({"on": true})).unwrap();
+        let unloaded_target = json!({"type": "channel-plugin-param", "channel": unloaded.project.channels[1].id, "id": 3});
+        unloaded.execute("controller.learn", &json!({"target": unloaded_target})).unwrap();
+        let rev_before_learn = unloaded.revision;
+        assert!(!unloaded.dirty);
+        let learned = unloaded.execute("controller.input", &json!({"cc": 76, "value": 0.5})).unwrap();
+        assert_eq!(learned["linked"], json!(false));
+        assert_eq!(unloaded.project.controllers.len(), 1);
+        assert!(unloaded.dirty, "learning a project link for an unloaded plugin dirties the session");
+        assert!(unloaded.revision > rev_before_learn);
+        assert!(unloaded.autosaved.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

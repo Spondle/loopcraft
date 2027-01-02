@@ -244,6 +244,7 @@ pub(crate) struct Edits {
     pending: Vec<(u64, Change, u64)>,
     batch: Vec<Change>,
     batch_seqs: Vec<u64>,
+    revision: u64,
 }
 
 impl Default for Edits {
@@ -254,7 +255,7 @@ impl Default for Edits {
 
 impl Edits {
     pub(crate) fn new() -> Self {
-        Edits { pending: Vec::with_capacity(MAX_EDITS), batch: Vec::with_capacity(MAX_EDITS), batch_seqs: Vec::with_capacity(MAX_EDITS) }
+        Edits { pending: Vec::with_capacity(MAX_EDITS), batch: Vec::with_capacity(MAX_EDITS), batch_seqs: Vec::with_capacity(MAX_EDITS), revision: 0 }
     }
 
     /// Notes the latest value (0–1) for parameter `id` of plugin `uid`; replaces an earlier
@@ -268,9 +269,15 @@ impl Edits {
         if let Some((_, existing, existing_seq)) = self.pending.iter_mut().find(|(u, c, _)| *u == uid && c.id == id) {
             *existing = change;
             *existing_seq = seq;
+            self.revision = self.revision.wrapping_add(1);
         } else if self.pending.len() < self.pending.capacity() {
             self.pending.push((uid, change, seq));
+            self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Returns the changes and matching sequence numbers for `uid` in this block: `sent` alone

@@ -789,12 +789,20 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.controllers.switches.midi_remote {
         return Ok(json!({"ignored": true}));
     }
-    let warning = match s.controllers.learn(&s.project, (channel, cc)) {
+    let outcome = s.controllers.learn(&s.project, (channel, cc));
+    let learned_project = matches!(outcome, Learn::Link(_, false));
+    let warning = match outcome {
         Learn::Detected => return Ok(json!({"linked": false})),
         Learn::Link(link, global) => connect(s, link, global)?.1,
         Learn::Pass => Value::Null,
     };
     let Some(link) = linked(&s.project, (channel, cc)) else {
+        if learned_project {
+            s.dirty = true;
+            s.revision += 1;
+            s.autosaved = None;
+            s.autosaved_pending = None;
+        }
         return Ok(warned(json!({"linked": false}), warning));
     };
     let (target, level) = (link.target, link.mapping.apply(value));
@@ -810,17 +818,28 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
         let allowed =
             hosted.is_some_and(|h| hosts.plays(h) && hosts.params_of(h).is_some_and(|params| params.iter().any(|param| param.id == id && param.automatable)));
         if allowed {
-            s.with_renderer(|r| r.set_hosted_param(uid, id, level));
+            if s.scripts.running() {
+                s.scripts.hosted_outbox.push((uid, id, level));
+            } else {
+                s.with_renderer(|r| r.set_hosted_param(uid, id, level));
+            }
+            s.revision += 1;
             s.autosaved = None;
+            s.autosaved_pending = None;
         }
         allowed
     } else {
         s.edit().apply_automation(&target, level);
         true
     };
-    if moved {
+    if moved || learned_project {
         // Not an undo step (see the module notes) unless automation records it, but still a change worth saving.
         s.dirty = true;
+        if learned_project && !moved {
+            s.revision += 1;
+            s.autosaved = None;
+            s.autosaved_pending = None;
+        }
     }
     Ok(warned(json!({"linked": moved, "target": target}), warning))
 }

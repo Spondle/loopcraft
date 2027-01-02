@@ -1624,6 +1624,11 @@ impl Renderer {
         self.hosted_edits.pending_uids()
     }
 
+    /// Monotonic counter bumped each time a live hosted parameter edit is accepted.
+    pub fn hosted_edits_revision(&self) -> u64 {
+        self.hosted_edits.revision()
+    }
+
     fn touch(&mut self, channel: usize, note: Note) {
         if self.touches.len() < MAX_TOUCHES {
             self.touches.push((channel, note));
