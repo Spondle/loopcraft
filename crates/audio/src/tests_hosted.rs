@@ -1632,3 +1632,19 @@ fn full_batch_preserves_all_live_edits_and_replaces_last_matching_curve_entry() 
     assert_eq!(seqs.iter().filter(|&&s| s != 0).count(), 3);
     assert!(!edits.has_pending());
 }
+
+#[test]
+fn pending_queue_full_rejects_new_param_and_allows_updating_existing() {
+    let mut edits = hosted::Edits::new();
+    for id in 0..512 {
+        assert!(edits.set(146, id, 0.5), "slot {id} should be accepted");
+    }
+    let rev = edits.revision();
+    assert!(!edits.set(146, 512, 0.5), "513th distinct pending parameter must be rejected");
+    assert_eq!(edits.revision(), rev);
+    assert!(!edits.can_set_with(146, 512, &[]));
+    assert!(edits.can_set_with(146, 0, &[]));
+    assert!(edits.set(146, 0, 0.9), "updating an existing pending parameter must still succeed");
+    assert_eq!(edits.revision(), rev + 1);
+    assert!(!edits.set(146, 0, f32::NAN));
+}

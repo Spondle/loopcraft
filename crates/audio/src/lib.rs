@@ -1609,9 +1609,16 @@ impl Renderer {
     }
 
     /// Sends a one-shot parameter change (0–1) to the installed plugin `uid` on its next processed
-    /// block, replacing any earlier undelivered change for the same parameter.
-    pub fn set_hosted_param(&mut self, uid: u64, id: u32, value: f32) {
-        self.hosted_edits.set(uid, id, value);
+    /// block, replacing any earlier undelivered change for the same parameter. Returns `false` if
+    /// `value` is not finite or the pending queue is full for a new parameter.
+    pub fn set_hosted_param(&mut self, uid: u64, id: u32, value: f32) -> bool {
+        self.hosted_edits.set(uid, id, value)
+    }
+
+    /// Whether a live edit for `(uid, id)` can be accepted alongside queued `extra` entries
+    /// (such as a running script's outbox) without overflowing the pending queue.
+    pub fn can_set_hosted_param(&self, uid: u64, id: u32, extra: &[(u64, u32, f32)]) -> bool {
+        self.hosted_edits.can_set_with(uid, id, extra)
     }
 
     /// Whether any live hosted-plugin parameter edit is still waiting for a processed block.

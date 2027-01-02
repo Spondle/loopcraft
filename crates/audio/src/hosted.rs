@@ -260,9 +260,10 @@ impl Edits {
 
     /// Notes the latest value (0–1) for parameter `id` of plugin `uid`; replaces an earlier
     /// undelivered change for the same parameter so sweeps never lose their final position.
-    pub(crate) fn set(&mut self, uid: u64, id: u32, value: f32) {
+    /// Returns `false` if `value` is not finite or the pending queue is full for a new parameter.
+    pub(crate) fn set(&mut self, uid: u64, id: u32, value: f32) -> bool {
         if !value.is_finite() {
-            return;
+            return false;
         }
         let change = Change { id, at: 0, value: value.clamp(0.0, 1.0) };
         let seq = next_edit_seq();
@@ -270,10 +271,31 @@ impl Edits {
             *existing = change;
             *existing_seq = seq;
             self.revision = self.revision.wrapping_add(1);
+            true
         } else if self.pending.len() < self.pending.capacity() {
             self.pending.push((uid, change, seq));
             self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
         }
+    }
+
+    /// Whether `(uid, id)` can be accepted without overflowing `pending` once `extra`
+    /// `(uid, id, value)` entries (such as a running script's outbox) are counted.
+    pub(crate) fn can_set_with(&self, uid: u64, id: u32, extra: &[(u64, u32, f32)]) -> bool {
+        if self.pending.iter().any(|(u, c, _)| *u == uid && c.id == id) || extra.iter().any(|&(u, param, _)| u == uid && param == id) {
+            return true;
+        }
+        let mut distinct = self.pending.len();
+        for (i, &(u, param, _)) in extra.iter().enumerate() {
+            let in_pending = self.pending.iter().any(|(pu, pc, _)| *pu == u && pc.id == param);
+            let seen_before = extra.iter().take(i).any(|&(eu, eparam, _)| eu == u && eparam == param);
+            if !in_pending && !seen_before {
+                distinct += 1;
+            }
+        }
+        distinct < self.pending.capacity()
     }
 
     pub(crate) fn revision(&self) -> u64 {

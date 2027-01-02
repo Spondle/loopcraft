@@ -243,6 +243,9 @@ pub struct Controllers {
     /// Program changes in command order, each with the port selected when it was requested.
     #[serde(skip)]
     pub outbox: Vec<(String, ProgramChange)>,
+    /// Whether the most recent `controller.input` rejected an eligible hosted parameter edit (e.g. full queue).
+    #[serde(skip)]
+    pub(crate) last_hosted_rejected: bool,
 }
 
 /// How the learn queue handles an incoming hardware control.
@@ -429,6 +432,9 @@ pub(crate) fn moved_level(s: &Session, id: &str, p: &Value, target: &Target) -> 
     }
     let link = linked(&s.project, source)?;
     if link.target != *target {
+        return None;
+    }
+    if s.project.plugin_param(target).is_some() && s.controllers.last_hosted_rejected {
         return None;
     }
     Some(link.mapping.apply(need(p, "value").ok()? as f32))
@@ -785,6 +791,7 @@ fn set_mapping(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn input(s: &mut Session, p: &Value) -> Result<Value> {
+    s.controllers.last_hosted_rejected = false;
     let ((channel, cc), value) = (source(p)?, need(p, "value")? as f32);
     if !s.controllers.switches.midi_remote {
         return Ok(json!({"ignored": true}));
@@ -817,17 +824,27 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
         let hosts = s.with_renderer(|r| r.hosts());
         let allowed =
             hosted.is_some_and(|h| hosts.plays(h) && hosts.params_of(h).is_some_and(|params| params.iter().any(|param| param.id == id && param.automatable)));
-        if allowed {
+        let accepted = if allowed {
             if s.scripts.running() {
-                s.scripts.hosted_outbox.push((uid, id, level));
+                let ok = level.is_finite() && s.with_renderer(|r| r.can_set_hosted_param(uid, id, &s.scripts.hosted_outbox));
+                if ok {
+                    s.scripts.hosted_outbox.push((uid, id, level));
+                }
+                ok
             } else {
-                s.with_renderer(|r| r.set_hosted_param(uid, id, level));
+                s.with_renderer(|r| r.set_hosted_param(uid, id, level))
             }
+        } else {
+            false
+        };
+        if accepted {
             s.revision += 1;
             s.autosaved = None;
             s.autosaved_pending = None;
+        } else if allowed {
+            s.controllers.last_hosted_rejected = true;
         }
-        allowed
+        accepted
     } else {
         s.edit().apply_automation(&target, level);
         true

@@ -1578,6 +1578,7 @@ mod tests {
         /// Their default, 1 of 0..4, is half way along their own 0..1 (its units are its square, four times over).
         struct Stand {
             lists: bool,
+            many: bool,
             pending: Option<f32>,
             applied: f32,
         }
@@ -1590,7 +1591,14 @@ mod tests {
             fn params(&self) -> Vec<Param> {
                 let param =
                     |id, name: &str, automatable| Param { id, name: name.into(), min: 0.0, max: 4.0, default: 1.0, normal_default: 0.5, steps: 0, automatable };
-                if self.lists { vec![param(3, "Cutoff", true), param(8, "Meter", false)] } else { Vec::new() }
+                if !self.lists {
+                    return Vec::new();
+                }
+                let mut params = vec![param(3, "Cutoff", true), param(8, "Meter", false)];
+                if self.many {
+                    params.extend((100..613).map(|id| param(id, &format!("P{id}"), true)));
+                }
+                params
             }
             fn automate(&mut self, changes: &[hosted::Change]) {
                 if let Some(value) = changes.iter().rfind(|c| c.id == 3).map(|c| c.value) {
@@ -1606,8 +1614,9 @@ mod tests {
             fn load(&self, entry: &Hosted, _: &[u8], _: f32, _: usize) -> std::result::Result<Box<dyn hosted::Plugin>, String> {
                 // Only these: every other plugin of the engine's tests still fails to load.
                 match entry.id.as_str() {
-                    "knobs" | "fx" => Ok(Box::new(Stand { lists: true, pending: None, applied: 0.5 })),
-                    "silent" => Ok(Box::new(Stand { lists: false, pending: None, applied: 0.5 })),
+                    "knobs" => Ok(Box::new(Stand { lists: true, many: false, pending: None, applied: 0.5 })),
+                    "fx" => Ok(Box::new(Stand { lists: true, many: true, pending: None, applied: 0.5 })),
+                    "silent" => Ok(Box::new(Stand { lists: false, many: false, pending: None, applied: 0.5 })),
                     other => Err(format!("no plugin {other}")),
                 }
             }
@@ -1774,6 +1783,46 @@ mod tests {
         knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
         assert_eq!(knobs.with_renderer(|r| r.hosts().get(9301).unwrap().lock().unwrap().save()), Some(0.4_f32.to_le_bytes().to_vec()));
 
+        // Filling the 512-slot pending queue on a disabled effect reports rejection for a new
+        // parameter (both directly and inside scripts) while updates to pending ones still succeed.
+        knobs.edit().mixer[1].effects[0].enabled = false;
+        knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        for id in 100..612 {
+            let target = json!({"type": "effect-plugin-param", "insert": 1, "slot": 0, "id": id});
+            knobs.execute("controller.link", &json!({"target": target, "cc": 75})).unwrap();
+            let out = knobs.execute("controller.input", &json!({"cc": 75, "value": 0.5})).unwrap();
+            assert_eq!(out["linked"], json!(true), "param {id} should fit in pending queue");
+        }
+        let target_overflow = json!({"type": "effect-plugin-param", "insert": 1, "slot": 0, "id": 612});
+        knobs.execute("controller.link", &json!({"target": target_overflow, "cc": 75})).unwrap();
+        knobs.dirty = false;
+        knobs.autosaved = Some(knobs.revision);
+        let rev_full = knobs.revision;
+        let rejected = knobs.execute("controller.input", &json!({"cc": 75, "value": 0.5})).unwrap();
+        assert_eq!(rejected["linked"], json!(false), "513th distinct pending edit must be rejected");
+        assert!(!knobs.dirty);
+        assert_eq!(knobs.revision, rev_full);
+        assert_eq!(knobs.autosaved, Some(rev_full));
+        knobs.execute("script.run", &json!({"text": "controller.input {\"cc\": 75, \"value\": 0.5}"})).unwrap();
+        assert!(!knobs.dirty);
+        assert_eq!(knobs.revision, rev_full);
+        assert!(knobs.scripts.hosted_outbox.is_empty());
+
+        let target_existing = json!({"type": "effect-plugin-param", "insert": 1, "slot": 0, "id": 100});
+        knobs.execute("controller.link", &json!({"target": target_existing, "cc": 75})).unwrap();
+        knobs.dirty = false;
+        knobs.autosaved = Some(knobs.revision);
+        let rev_update = knobs.revision;
+        let updated = knobs.execute("controller.input", &json!({"cc": 75, "value": 0.25})).unwrap();
+        assert_eq!(updated["linked"], json!(true), "updating an already-pending parameter must succeed");
+        assert!(knobs.dirty);
+        assert!(knobs.revision > rev_update);
+        assert!(knobs.autosaved.is_none());
+
+        knobs.edit().mixer[1].effects[0].enabled = true;
+        knobs.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+
         // Learning a project link for an unloaded hosted plugin dirties the session and bumps revision.
         let mut unloaded = Session::default();
         unloaded.edit().channels[1].plugin = Plugin::of_hosted(Hosted { id: "missing".into(), name: "missing".into(), uid: 9399, ..Hosted::default() }, true);
@@ -1789,6 +1838,21 @@ mod tests {
         assert_eq!(unloaded.project.controllers.len(), 1);
         assert!(unloaded.dirty, "learning a project link for an unloaded plugin dirties the session");
         assert!(unloaded.revision > rev_before_learn);
+        assert!(unloaded.autosaved.is_none());
+
+        // Replacing an existing link for an unloaded hosted plugin also dirties the session and bumps revision.
+        unloaded.dirty = false;
+        unloaded.autosaved = Some(unloaded.revision);
+        let unloaded_channel = unloaded.project.channels[1].id;
+        let replacement_target = json!({"type": "channel-plugin-param", "channel": unloaded_channel, "id": 4});
+        unloaded.execute("controller.learn", &json!({"target": replacement_target})).unwrap();
+        let rev_before_replace = unloaded.revision;
+        let replaced = unloaded.execute("controller.input", &json!({"cc": 76, "value": 0.25})).unwrap();
+        assert_eq!(replaced["linked"], json!(false));
+        assert_eq!(unloaded.project.controllers.len(), 1);
+        assert_eq!(unloaded.project.controllers[0].target, Target::ChannelPluginParam { channel: unloaded_channel, id: 4 });
+        assert!(unloaded.dirty, "replacing a project link for an unloaded plugin dirties the session");
+        assert!(unloaded.revision > rev_before_replace);
         assert!(unloaded.autosaved.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
