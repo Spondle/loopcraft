@@ -453,13 +453,17 @@ impl FxChain {
             if !slot.enabled {
                 continue;
             }
+            let has_pending_edit =
+                kind == PluginKind::HostedEffect && slot.plugin.hosted.as_deref().is_some_and(|h| hosts.plays(h) && hosted_changes.has_pending(h.uid));
             // Smart disable: silence in and, for long enough, silence out is passed through as it
             // is, and the first block with sound in it is processed whole. The effect's memory
             // stays as it was (a free-running LFO stands still meanwhile).
             // A Lo-Fi with hiss or crackle sounds on its own while the song runs: it wakes as the
             // song starts, whatever comes in.
+            // A hosted effect with a pending MIDI controller edit wakes too so the edit lands on
+            // the next block even while stopped.
             if slot.smart_disable {
-                if !silent(l, r) || (kind == PluginKind::LoFi && crate::lofi::LoFi::sounds(&slot.plugin, &song)) {
+                if has_pending_edit || !silent(l, r) || (kind == PluginKind::LoFi && crate::lofi::LoFi::sounds(&slot.plugin, &song)) {
                     *quiet = 0;
                 } else if *quiet >= sleep_after(slot, sr) && !state.letting_go() {
                     state.let_go();
@@ -474,7 +478,7 @@ impl FxChain {
             let idle = nothing(l) && nothing(r) && *bus.get_or_insert_with(|| key.iter().all(|side| nothing(side)));
             if !idle {
                 *rest = Rest::of(state, false);
-            } else if rest.asleep && mix.is_finite() && cost::may_rest() {
+            } else if !has_pending_edit && rest.asleep && mix.is_finite() && cost::may_rest() {
                 state.pass(l.len());
                 *quiet = if slot.smart_disable { quiet.saturating_add(l.len()) } else { 0 };
                 continue;

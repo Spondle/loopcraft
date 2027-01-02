@@ -1369,6 +1369,8 @@ pub struct Vst3 {
     pending_seqs: Vec<u64>,
     /// Reusable buffer for editor edits drained during `process`: `(id, value, seq, applied)`.
     editor_edits: Vec<(ParamID, ParamValue, u64, bool)>,
+    /// Highest live edit sequence already applied per parameter in `Instance::params`.
+    applied_seqs: Vec<u64>,
     /// The value (0..1) each of its parameters was last sent, in the order of `Instance::params`:
     /// where a change jumps from.
     last: Vec<ParamValue>,
@@ -1400,6 +1402,7 @@ impl Vst3 {
         let outs = instance.outs.first().copied().unwrap_or(0).max(0) as usize;
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
         let last = instance.values.clone();
+        let applied_seqs = vec![0; last.len()];
         let instance = Arc::new(instance);
         INSTANCES.lock().unwrap_or_else(PoisonError::into_inner).push((handle, Arc::downgrade(&instance)));
         let room = |n: usize| (0..n).map(|_| vec![0.0; max_block]).collect::<Vec<_>>();
@@ -1415,6 +1418,7 @@ impl Vst3 {
             pending: Vec::with_capacity(MAX_EDITS),
             pending_seqs: Vec::with_capacity(MAX_EDITS),
             editor_edits: Vec::with_capacity(MAX_EDITS),
+            applied_seqs,
             last,
             input: room(ins),
             extra: room(outs.saturating_sub(2)),
@@ -1422,6 +1426,11 @@ impl Vst3 {
             out_ptrs: Vec::with_capacity(outs.max(2)),
         }
     }
+}
+
+/// Returns whether a deferred editor edit with `edit_seq` is older than `applied_seq`.
+fn applied_blocks_edit(applied_seq: u64, edit_seq: u64) -> bool {
+    applied_seq > edit_seq
 }
 
 /// Where the song is, as VST3 tells a plugin playing at `rate`: its tempo, signature, play state
@@ -1507,20 +1516,34 @@ impl Played for Vst3 {
             }));
         }
         // The edits its editor made since the last block, ordered against live controller edits by
-        // sequence number so the latest edit for each parameter wins at frame 0.
+        // sequence number so the latest edit for each parameter wins at frame 0 (and a deferred
+        // editor edit older than an already-applied live edit is skipped).
         self.changes.clear();
         self.editor_edits.clear();
         if let Ok(mut edits) = instance.edits.try_lock() {
-            self.editor_edits.extend(edits.drain(..).map(|(id, value, seq)| (id, value, seq, false)));
+            for (id, value, seq) in edits.drain(..) {
+                let stale = instance
+                    .params
+                    .binary_search_by_key(&id, |p| p.id)
+                    .ok()
+                    .and_then(|at| self.applied_seqs.get(at))
+                    .is_some_and(|&applied| applied_blocks_edit(applied, seq));
+                if !stale {
+                    self.editor_edits.push((id, value, seq, false));
+                }
+            }
         }
-        let apply_editor = |changes: &ComWrapper<Changes>, last: &mut [ParamValue], id: ParamID, value: ParamValue| {
+        let apply_editor = |changes: &ComWrapper<Changes>, last: &mut [ParamValue], applied_seqs: &mut [u64], id: ParamID, value: ParamValue, seq: u64| {
             if let Some(queue) = changes.queue(id).and_then(|at| changes.queues.get(at)) {
                 queue.jump(0, value, value);
             }
-            if let Ok(at) = instance.params.binary_search_by_key(&id, |p| p.id)
-                && let Some(was) = last.get_mut(at)
-            {
-                *was = value;
+            if let Ok(at) = instance.params.binary_search_by_key(&id, |p| p.id) {
+                if let Some(was) = last.get_mut(at) {
+                    *was = value;
+                }
+                if let Some(applied) = applied_seqs.get_mut(at) {
+                    *applied = (*applied).max(seq);
+                }
             }
         };
         let superseded_by_pending = |id: ParamID, edit_seq: u64| {
@@ -1528,7 +1551,7 @@ impl Played for Vst3 {
         };
         for &mut (id, value, edit_seq, ref mut applied) in &mut self.editor_edits {
             if superseded_by_pending(id, edit_seq) {
-                apply_editor(&self.changes, &mut self.last, id, value);
+                apply_editor(&self.changes, &mut self.last, &mut self.applied_seqs, id, value, edit_seq);
                 *applied = true;
             }
         }
@@ -1552,11 +1575,16 @@ impl Played for Vst3 {
             if let Some(was) = self.last.get_mut(at) {
                 *was = value;
             }
+            if pending_seq != 0
+                && let Some(applied) = self.applied_seqs.get_mut(at)
+            {
+                *applied = (*applied).max(pending_seq);
+            }
         }
         self.pending_seqs.clear();
-        for &(id, value, _, applied) in &self.editor_edits {
+        for &(id, value, edit_seq, applied) in &self.editor_edits {
             if !applied {
-                apply_editor(&self.changes, &mut self.last, id, value);
+                apply_editor(&self.changes, &mut self.last, &mut self.applied_seqs, id, value, edit_seq);
             }
         }
         // Room for the changes it reports (its meters, say), which are not read yet.
@@ -1769,5 +1797,13 @@ mod run_loop_tests {
         }
         frame.forget(ended);
         assert_eq!(registrations(&frame, 1003).len(), 1, "the new registration is not the one that ended");
+    }
+
+    #[test]
+    fn deferred_editor_edits_older_than_an_applied_live_edit_are_skipped() {
+        assert!(applied_blocks_edit(2, 1));
+        assert!(!applied_blocks_edit(2, 2));
+        assert!(!applied_blocks_edit(2, 3));
+        assert!(!applied_blocks_edit(0, 1));
     }
 }

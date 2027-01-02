@@ -314,6 +314,10 @@ impl Edits {
         !self.pending.is_empty()
     }
 
+    pub(crate) fn has_pending_for(&self, uid: u64) -> bool {
+        self.pending.iter().any(|(u, _, _)| *u == uid)
+    }
+
     pub(crate) fn pending_uids(&self) -> Vec<u64> {
         let mut uids = Vec::new();
         for (uid, _, _) in &self.pending {
@@ -356,6 +360,10 @@ impl<'a> BlockChanges<'a> {
 
     pub(crate) fn with_edits(sent: &'a Sent, edits: &'a mut Edits) -> Self {
         Self { sent, edits: Some(edits) }
+    }
+
+    pub(crate) fn has_pending(&self, uid: u64) -> bool {
+        self.edits.as_deref().is_some_and(|edits| edits.has_pending_for(uid))
     }
 
     pub(crate) fn take_for(&mut self, uid: u64) -> (&[Change], &[u64]) {

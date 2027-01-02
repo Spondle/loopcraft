@@ -1637,6 +1637,12 @@ mod tests {
         assert!(knobs.autosaved.is_none());
         let _ = knobs.autosave().unwrap();
         assert!(knobs.autosaved.is_none(), "recovery stays stale until the queued edit is delivered");
+        let zip = knobs.execute("file.exportZip", &json!({"path": dir.join("song.zip").to_string_lossy()})).unwrap();
+        assert!(zip["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|s| s.contains("pending MIDI controller edit")))));
+        assert!(knobs.dirty, "exportZip preserves dirty state");
+        let tpl = knobs.execute("file.saveAsTemplate", &json!({"name": "Pending Test"})).unwrap();
+        assert!(tpl["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|s| s.contains("pending MIDI controller edit")))));
+        assert!(knobs.dirty, "saveAsTemplate preserves dirty state");
         let saved = knobs.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
         assert!(saved["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|s| s.contains("pending MIDI controller edit")))));
         assert!(knobs.dirty, "save keeps dirty while an edit has not reached its plugin");

@@ -1594,3 +1594,21 @@ fn pending_hosted_edits_report_their_uids_and_carry_edit_sequence_order() {
     assert_eq!(seqs.first().copied(), Some(0));
     assert!(seqs.get(1).copied().is_some_and(|seq| seq > before && seq < after));
 }
+
+#[test]
+fn a_pending_live_edit_wakes_a_smart_disabled_hosted_effect_on_silent_input() {
+    let mut p = project();
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("knobs", 144), false), smart_disable: true, ..EffectSlot::default() });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let mut out = vec![0.0; 2 * 256];
+    // Render enough silence for smart disable to put the effect to sleep.
+    for _ in 0..200 {
+        r.render(&mut out);
+    }
+    assert!(turned(144).is_empty());
+    r.set_hosted_param(144, 4, 0.42);
+    assert!(r.has_pending_hosted_edits());
+    r.render(&mut out);
+    assert!(!r.has_pending_hosted_edits());
+    assert_eq!(turned(144), vec![vec![hosted::Change { id: 4, at: 0, value: 0.42 }]]);
+}
