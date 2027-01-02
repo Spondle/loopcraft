@@ -1612,3 +1612,23 @@ fn a_pending_live_edit_wakes_a_smart_disabled_hosted_effect_on_silent_input() {
     assert!(!r.has_pending_hosted_edits());
     assert_eq!(turned(144), vec![vec![hosted::Change { id: 4, at: 0, value: 0.42 }]]);
 }
+
+#[test]
+fn full_batch_preserves_all_live_edits_and_replaces_last_matching_curve_entry() {
+    let mut sent = hosted::Sent::with_capacity(512);
+    for step in 0..512 {
+        sent.push(145, hosted::Change { id: 4, at: 0, value: if step < 256 { 0.1 } else { 0.9 } });
+    }
+    let mut edits = hosted::Edits::new();
+    edits.set(145, 4, 0.6);
+    edits.set(145, 5, 0.7);
+    edits.set(145, 6, 0.8);
+    let (changes, seqs) = edits.take_for(145, sent.of(145));
+    assert_eq!(changes.len(), 512);
+    let last_of = |id: u32| changes.iter().rfind(|c| c.id == id).map(|c| c.value);
+    assert_eq!(last_of(4), Some(0.6), "live edit replaces the last matching curve entry, not the first");
+    assert_eq!(last_of(5), Some(0.7), "first overflow live edit is not overwritten by the second");
+    assert_eq!(last_of(6), Some(0.8));
+    assert_eq!(seqs.iter().filter(|&&s| s != 0).count(), 3);
+    assert!(!edits.has_pending());
+}

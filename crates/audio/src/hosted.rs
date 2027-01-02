@@ -289,21 +289,29 @@ impl Edits {
         }
         let mut i = 0;
         while i < self.pending.len() {
-            if self.pending.get(i).is_some_and(|(u, _, _)| *u == uid) {
-                let (_, change, seq) = self.pending.remove(i);
-                if self.batch.len() < cap {
-                    self.batch.push(change);
-                    self.batch_seqs.push(seq);
-                } else if let Some(at) = self.batch.iter().position(|c| c.id == change.id) {
-                    if let (Some(slot), Some(slot_seq)) = (self.batch.get_mut(at), self.batch_seqs.get_mut(at)) {
-                        *slot = change;
-                        *slot_seq = seq;
-                    }
-                } else if let (Some(last), Some(last_seq)) = (self.batch.last_mut(), self.batch_seqs.last_mut()) {
-                    *last = change;
-                    *last_seq = seq;
+            let Some(&(u, change, seq)) = self.pending.get(i) else { break };
+            if u != uid {
+                i += 1;
+                continue;
+            }
+            if self.batch.len() < cap {
+                self.batch.push(change);
+                self.batch_seqs.push(seq);
+                self.pending.remove(i);
+            } else if let Some(at) = self.batch.iter().rposition(|c| c.id == change.id) {
+                if let (Some(slot), Some(slot_seq)) = (self.batch.get_mut(at), self.batch_seqs.get_mut(at)) {
+                    *slot = change;
+                    *slot_seq = seq;
                 }
+                self.pending.remove(i);
+            } else if let Some(evict) = self.batch_seqs.iter().rposition(|&s| s == 0) {
+                self.batch.remove(evict);
+                self.batch_seqs.remove(evict);
+                self.batch.push(change);
+                self.batch_seqs.push(seq);
+                self.pending.remove(i);
             } else {
+                // Every slot holds a live edit already; keep this one pending for the next block.
                 i += 1;
             }
         }
