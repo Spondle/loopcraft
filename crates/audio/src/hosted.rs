@@ -12,7 +12,16 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+static EDIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic sequence number shared by live MIDI edits and plugin-editor edits so a plugin that
+/// buffers both can apply whichever happened last for each parameter.
+pub fn next_edit_seq() -> u64 {
+    EDIT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 use loopcraft_project::{Format, Hosted as Entry, Project};
 
@@ -170,6 +179,12 @@ pub trait Plugin: Send {
     /// what does not fit, and one that holds fewer points a parameter than it is handed keeps
     /// its last value.
     fn automate(&mut self, _changes: &[Change]) {}
+    /// Like [`Plugin::automate`], with a [`next_edit_seq`] sequence number per entry (`0` for
+    /// automation curves) so plugins that also queue editor edits keep the newer change per
+    /// parameter.
+    fn automate_ordered(&mut self, changes: &[Change], _seqs: &[u64]) {
+        self.automate(changes);
+    }
 }
 
 pub type Shared = Arc<Mutex<Box<dyn Plugin>>>;
@@ -226,8 +241,9 @@ const MAX_EDITS: usize = 512;
 /// next processed block, with a reusable buffer for merging them with [`Sent`]. Room is made up
 /// front so the audio thread never allocates.
 pub(crate) struct Edits {
-    pending: Vec<(u64, Change)>,
+    pending: Vec<(u64, Change, u64)>,
     batch: Vec<Change>,
+    batch_seqs: Vec<u64>,
 }
 
 impl Default for Edits {
@@ -238,7 +254,7 @@ impl Default for Edits {
 
 impl Edits {
     pub(crate) fn new() -> Self {
-        Edits { pending: Vec::with_capacity(MAX_EDITS), batch: Vec::with_capacity(MAX_EDITS) }
+        Edits { pending: Vec::with_capacity(MAX_EDITS), batch: Vec::with_capacity(MAX_EDITS), batch_seqs: Vec::with_capacity(MAX_EDITS) }
     }
 
     /// Notes the latest value (0–1) for parameter `id` of plugin `uid`; replaces an earlier
@@ -248,44 +264,70 @@ impl Edits {
             return;
         }
         let change = Change { id, at: 0, value: value.clamp(0.0, 1.0) };
-        if let Some((_, existing)) = self.pending.iter_mut().find(|(u, c)| *u == uid && c.id == id) {
+        let seq = next_edit_seq();
+        if let Some((_, existing, existing_seq)) = self.pending.iter_mut().find(|(u, c, _)| *u == uid && c.id == id) {
             *existing = change;
+            *existing_seq = seq;
         } else if self.pending.len() < self.pending.capacity() {
-            self.pending.push((uid, change));
+            self.pending.push((uid, change, seq));
         }
     }
 
-    /// Returns the changes for `uid` in this block: `sent` alone when no live edit waits for `uid`,
-    /// otherwise `sent` followed by the pending live edits (which are cleared as they are taken).
-    pub(crate) fn take_for<'a>(&'a mut self, uid: u64, sent: &'a [Change]) -> &'a [Change] {
-        if !self.pending.iter().any(|(u, _)| *u == uid) {
-            return sent;
+    /// Returns the changes and matching sequence numbers for `uid` in this block: `sent` alone
+    /// (with empty sequences) when no live edit waits for `uid`, otherwise `sent` (`seq = 0`)
+    /// followed by the pending live edits (which are cleared as they are taken).
+    pub(crate) fn take_for<'a>(&'a mut self, uid: u64, sent: &'a [Change]) -> (&'a [Change], &'a [u64]) {
+        if !self.pending.iter().any(|(u, _, _)| *u == uid) {
+            return (sent, &[]);
         }
         self.batch.clear();
+        self.batch_seqs.clear();
         let cap = self.batch.capacity();
-        self.batch.extend(sent.iter().take(cap).copied());
+        for change in sent.iter().take(cap).copied() {
+            self.batch.push(change);
+            self.batch_seqs.push(0);
+        }
         let mut i = 0;
         while i < self.pending.len() {
-            if self.pending.get(i).is_some_and(|(u, _)| *u == uid) {
-                let (_, change) = self.pending.remove(i);
+            if self.pending.get(i).is_some_and(|(u, _, _)| *u == uid) {
+                let (_, change, seq) = self.pending.remove(i);
                 if self.batch.len() < cap {
                     self.batch.push(change);
-                } else if let Some(slot) = self.batch.iter_mut().find(|c| c.id == change.id) {
-                    *slot = change;
-                } else if let Some(last) = self.batch.last_mut() {
+                    self.batch_seqs.push(seq);
+                } else if let Some(at) = self.batch.iter().position(|c| c.id == change.id) {
+                    if let (Some(slot), Some(slot_seq)) = (self.batch.get_mut(at), self.batch_seqs.get_mut(at)) {
+                        *slot = change;
+                        *slot_seq = seq;
+                    }
+                } else if let (Some(last), Some(last_seq)) = (self.batch.last_mut(), self.batch_seqs.last_mut()) {
                     *last = change;
+                    *last_seq = seq;
                 }
             } else {
                 i += 1;
             }
         }
-        &self.batch
+        (&self.batch, &self.batch_seqs)
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn pending_uids(&self) -> Vec<u64> {
+        let mut uids = Vec::new();
+        for (uid, _, _) in &self.pending {
+            if !uids.contains(uid) {
+                uids.push(*uid);
+            }
+        }
+        uids
     }
 
     /// Drops edits for plugins that are no longer in `project` or whose loaded copy in `hosts`
     /// belongs to another plugin under the same uid.
     pub(crate) fn retain_active(&mut self, project: &Project, hosts: &Hosts) {
-        self.pending.retain(|(uid, _)| {
+        self.pending.retain(|(uid, _, _)| {
             let entry = project
                 .channels
                 .iter()
@@ -297,7 +339,7 @@ impl Edits {
     }
 
     pub(crate) fn held(&self) -> usize {
-        self.pending.capacity() + self.batch.capacity()
+        self.pending.capacity() + self.batch.capacity() + self.batch_seqs.capacity()
     }
 }
 
@@ -316,11 +358,11 @@ impl<'a> BlockChanges<'a> {
         Self { sent, edits: Some(edits) }
     }
 
-    pub(crate) fn take_for(&mut self, uid: u64) -> &[Change] {
+    pub(crate) fn take_for(&mut self, uid: u64) -> (&[Change], &[u64]) {
         let sent = self.sent.of(uid);
         match self.edits.as_deref_mut() {
             Some(edits) => edits.take_for(uid, sent),
-            None => sent,
+            None => (sent, &[]),
         }
     }
 }

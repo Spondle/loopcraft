@@ -1612,10 +1612,41 @@ mod tests {
         // A loaded copy that lists no parameters has none to drive, whatever the other session's says.
         assert!(add(&mut silent, 3).is_err() && silent.project.automation.is_empty());
 
-        // A MIDI controller or a control-surface control cannot drive one: refused, not linked to nothing.
+        // A MIDI controller can link to an automatable parameter per project (not globally or on
+        // a control surface); non-automatable and unknown ids remain refused.
         let target = json!({"type": "channel-plugin-param", "channel": knobs.project.channels[1].id, "id": 3});
-        assert!(knobs.execute("controller.link", &json!({"target": target, "cc": 74})).is_err() && knobs.project.controllers.is_empty());
+        assert!(knobs.execute("controller.link", &json!({"target": target, "cc": 74, "global": true})).is_err());
+        assert!(knobs.execute("controller.link", &json!({"target": target, "cc": 74})).is_ok() && knobs.project.controllers.len() == 1);
+        for bad in [8u32, 5] {
+            let bad = json!({"type": "channel-plugin-param", "channel": knobs.project.channels[1].id, "id": bad});
+            assert!(knobs.execute("controller.link", &json!({"target": bad, "cc": 75})).is_err() && knobs.project.controllers.len() == 1);
+        }
         assert!(knobs.execute("surface.add", &json!({"target": target})).is_err() && knobs.project.surface.is_empty());
+
+        // Pending hosted edits keep autosave stale and warn/stay dirty on save until delivered.
+        let dir = std::env::temp_dir().join(format!("loopcraft-hosted-midi-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::autosave::set_data_dir(dir.join("data"));
+        let path = dir.join("song.loop");
+        knobs.execute("options.midiRemote", &json!({"on": true})).unwrap();
+        assert!(knobs.autosave().unwrap());
+        assert_eq!(knobs.autosaved, Some(knobs.revision));
+        let out = knobs.execute("controller.input", &json!({"cc": 74, "value": 0.6})).unwrap();
+        assert_eq!(out["linked"], json!(true));
+        assert!(knobs.autosaved.is_none());
+        let _ = knobs.autosave().unwrap();
+        assert!(knobs.autosaved.is_none(), "recovery stays stale until the queued edit is delivered");
+        let saved = knobs.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert!(saved["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|s| s.contains("pending MIDI controller edit")))));
+        assert!(knobs.dirty, "save keeps dirty while an edit has not reached its plugin");
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        assert!(knobs.autosave().unwrap());
+        assert_eq!(knobs.autosaved, Some(knobs.revision));
+        let saved = knobs.execute("file.saveAs", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert!(saved.get("warnings").is_none());
+        assert!(!knobs.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

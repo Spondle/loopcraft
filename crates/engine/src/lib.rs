@@ -553,6 +553,8 @@ pub struct Session {
     pub(crate) unkept_editors: std::collections::BTreeSet<u64>,
     /// Whether plugins' own editors changed something that made no revision yet.
     pub(crate) uncounted_edits: bool,
+    /// True while running a save command whose renderer still held undelivered hosted MIDI edits.
+    pub(crate) pending_save_unsaved: bool,
     /// Notes cut or copied in the piano roll.
     pub(crate) clipboard: Vec<loopcraft_project::Note>,
     /// The steps of a channel rack row taken by `step.copyRow`.
@@ -659,6 +661,7 @@ impl Session {
             shown_editors: std::collections::BTreeSet::new(),
             unkept_editors: std::collections::BTreeSet::new(),
             uncounted_edits: false,
+            pending_save_unsaved: false,
             clipboard: Vec::new(),
             steps: None,
             clips: arrange::Clipboard::default(),
@@ -1370,7 +1373,10 @@ impl Session {
         // command is compared with: what is saved is no edit, but later undo steps, copies and
         // saves start from it.
         let mut unstored = self.project.clone();
-        let too_large = if commands::saves(self, id, params) { hosting::store_states(self) } else { Vec::new() };
+        let is_save = commands::saves(self, id, params);
+        let pending_hosted = if is_save { self.with_renderer(|r| r.pending_hosted_uids()) } else { Vec::new() };
+        self.pending_save_unsaved = !pending_hosted.is_empty();
+        let too_large = if is_save { hosting::store_states(self) } else { Vec::new() };
         let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
@@ -1388,6 +1394,7 @@ impl Session {
         }
         autoedit::leaving(self, id, params);
         let mut result = (cmd.run)(self, params);
+        self.pending_save_unsaved = false;
         // (An undo or redo is asked about before its step: [`Self::step_history`].)
         if result.is_ok() && cmd.history && !Arc::ptr_eq(&before, &self.project) {
             result = self.may_bring_in(&before, self.project.plugins()).and(result);
@@ -1491,8 +1498,13 @@ impl Session {
             }
         }
         self.sync();
-        // A plugin whose state is too large to keep is named: the file has the one it was last saved with.
-        let failed = failed.into_iter().chain(hosting::too_large_warnings(&self.project, &too_large, "file")).chain(std::mem::take(&mut self.unkept)).collect();
+        // A plugin whose state is too large to keep (or still has an undelivered MIDI edit) is named.
+        let failed = failed
+            .into_iter()
+            .chain(hosting::too_large_warnings(&self.project, &too_large, "file"))
+            .chain(hosting::pending_edit_warnings(&self.project, &pending_hosted))
+            .chain(std::mem::take(&mut self.unkept))
+            .collect();
         result.map(|value| with_warnings(value, failed))
     }
 

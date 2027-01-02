@@ -1565,3 +1565,32 @@ fn stale_live_hosted_param_edits_are_dropped_when_a_plugin_is_replaced_or_remove
     r.render(&mut out);
     assert!(turned(142).is_empty());
 }
+
+#[test]
+fn pending_hosted_edits_report_their_uids_and_carry_edit_sequence_order() {
+    let mut p = project();
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("knobs", 143), false), enabled: false, ..EffectSlot::default() });
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    let mut out = vec![0.0; 2 * 256];
+    let before = hosted::next_edit_seq();
+    r.set_hosted_param(143, 4, 0.5);
+    assert!(r.has_pending_hosted_edits());
+    assert_eq!(r.pending_hosted_uids(), vec![143]);
+    r.render(&mut out);
+    assert!(r.has_pending_hosted_edits(), "disabled effect keeps the edit pending");
+    p.mixer[0].effects[0].enabled = true;
+    r.set_project(Arc::new(p));
+    r.render(&mut out);
+    assert!(!r.has_pending_hosted_edits() && r.pending_hosted_uids().is_empty());
+
+    // Sequence numbers distinguish older live edits from later editor edits (and curves use 0).
+    let mut edits = hosted::Edits::new();
+    let mut sent = hosted::Sent::with_capacity(1);
+    sent.push(143, hosted::Change { id: 4, at: 0, value: 0.25 });
+    edits.set(143, 4, 0.6);
+    let after = hosted::next_edit_seq();
+    let (changes, seqs) = edits.take_for(143, sent.of(143));
+    assert_eq!(changes.len(), 2);
+    assert_eq!(seqs.first().copied(), Some(0));
+    assert!(seqs.get(1).copied().is_some_and(|seq| seq > before && seq < after));
+}

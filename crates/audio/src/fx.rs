@@ -491,9 +491,9 @@ impl FxChain {
                     // What automation and live MIDI links send it, for the block it processes now.
                     // (Only for the plugin they were meant for, as for an instrument.)
                     let hosted = slot.plugin.hosted.as_deref().filter(|h| hosts.plays(h));
-                    let changes = hosted.map_or(&[][..], |h| hosted_changes.take_for(h.uid));
+                    let (changes, seqs) = hosted.map_or((&[][..], &[][..]), |h| hosted_changes.take_for(h.uid));
                     if !changes.is_empty() {
-                        plugin.automate(changes);
+                        plugin.automate_ordered(changes, seqs);
                     }
                     if mix < 1.0 {
                         for (keep, side) in dry.iter_mut().zip([&*l, &*r]) {

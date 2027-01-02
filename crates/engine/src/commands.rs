@@ -627,8 +627,13 @@ fn project_bytes(s: &Session) -> Result<Vec<u8>> {
 
 fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
     s.path = Some(path.clone());
-    s.dirty = false;
-    s.clear_autosave();
+    if s.pending_save_unsaved {
+        s.dirty = true;
+        s.autosaved = None;
+    } else {
+        s.dirty = false;
+        s.clear_autosave();
+    }
     prefs::remember(s, &path);
     out["path"] = json!(path);
     out

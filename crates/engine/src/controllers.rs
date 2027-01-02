@@ -811,6 +811,7 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
             hosted.is_some_and(|h| hosts.plays(h) && hosts.params_of(h).is_some_and(|params| params.iter().any(|param| param.id == id && param.automatable)));
         if allowed {
             s.with_renderer(|r| r.set_hosted_param(uid, id, level));
+            s.autosaved = None;
         }
         allowed
     } else {

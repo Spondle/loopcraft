@@ -1614,6 +1614,16 @@ impl Renderer {
         self.hosted_edits.set(uid, id, value);
     }
 
+    /// Whether any live hosted-plugin parameter edit is still waiting for a processed block.
+    pub fn has_pending_hosted_edits(&self) -> bool {
+        self.hosted_edits.has_pending()
+    }
+
+    /// The plugin uids that still have undelivered live MIDI parameter edits.
+    pub fn pending_hosted_uids(&self) -> Vec<u64> {
+        self.hosted_edits.pending_uids()
+    }
+
     fn touch(&mut self, channel: usize, note: Note) {
         if self.touches.len() < MAX_TOUCHES {
             self.touches.push((channel, note));
@@ -3122,9 +3132,9 @@ impl Renderer {
                     // under the same uid, which plays on until the new one is loaded.)
                     let hosted = ch.plugin.hosted.as_deref().filter(|h| self.hosts.plays(h));
                     let sent = hosted.map_or(&[][..], |h| self.sent.of(h.uid));
-                    let changes = hosted.map_or(&[][..], |h| self.hosted_edits.take_for(h.uid, sent));
+                    let (changes, seqs) = hosted.map_or((&[][..], &[][..]), |h| self.hosted_edits.take_for(h.uid, sent));
                     if !changes.is_empty() {
-                        plugin.automate(changes);
+                        plugin.automate_ordered(changes, seqs);
                     }
                     let [l, r] = &mut self.hosted_out;
                     for side in [&mut *l, &mut *r] {

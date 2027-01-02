@@ -312,9 +312,14 @@ impl Session {
         if !self.dirty || held() {
             return Ok(false);
         }
+        let pending_before = self.with_renderer(|r| r.has_pending_hosted_edits());
         // (Save says which plugin's state is too large to keep: a copy made on a timer does not.)
         let _ = crate::hosting::store_states(self);
-        self.write_copy()
+        let wrote = self.write_copy()?;
+        if pending_before {
+            self.autosaved = None;
+        }
+        Ok(wrote)
     }
 
     /// The project could not take in work that was done: it counts as unsaved all the same.
