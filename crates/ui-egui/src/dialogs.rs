@@ -513,14 +513,20 @@ pub(crate) fn dropped_files(app: &mut LoopcraftApp, files: Vec<craft::ui::contra
                     "soundfont" => {
                         let safe = safe_filename(&name);
                         match app.session.load_soundfont_bytes(&safe, &bytes) {
-                            Ok(key) => crate::payload::open_file(app, &key, kind),
+                            Ok(key) => {
+                                crate::payload::open_file(app, &key, kind);
+                                app.session.reclaim_unused_memory_assets();
+                            }
                             Err(e) => app.status = e.to_string(),
                         }
                     }
                     _ => {
                         let safe = safe_filename(&name);
                         match app.session.load_sample_bytes(&safe, bytes) {
-                            Ok(key) => crate::payload::open_file(app, &key, kind),
+                            Ok(key) => {
+                                crate::payload::open_file(app, &key, kind);
+                                app.session.reclaim_unused_memory_assets();
+                            }
                             Err(e) => app.status = e.to_string(),
                         }
                     }
@@ -958,6 +964,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
                 match app.session.load_soundfont_bytes(&safe, &bytes) {
                     Ok(key) => {
                         app.exec("channel.add", crate::payload::channel_for(&key, "soundfont"));
+                        app.session.reclaim_unused_memory_assets();
                     }
                     Err(e) => app.status = e.to_string(),
                 }
@@ -966,6 +973,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
                     Ok(key) => {
                         set_param(&mut params, "path", json!(key));
                         app.invoke_with("file.importSample", params);
+                        app.session.reclaim_unused_memory_assets();
                     }
                     Err(e) => app.status = e.to_string(),
                 }
@@ -996,6 +1004,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
                 Ok(key) => {
                     set_param(&mut params, "path", json!(key));
                     app.invoke_with("channel.sample", params);
+                    app.session.reclaim_unused_memory_assets();
                 }
                 Err(e) => app.status = e.to_string(),
             }
@@ -1006,6 +1015,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
                 Ok(key) => {
                     set_param(&mut params, "path", json!(key));
                     app.invoke_with("pads.load", params);
+                    app.session.reclaim_unused_memory_assets();
                 }
                 Err(e) => app.status = e.to_string(),
             }
@@ -1016,6 +1026,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
                 Ok(key) => {
                     set_param(&mut params, field, json!(key));
                     app.exec(id, params);
+                    app.session.reclaim_unused_memory_assets();
                 }
                 Err(e) => app.status = e.to_string(),
             }
@@ -1042,6 +1053,7 @@ fn run_then_bytes(app: &mut LoopcraftApp, then: Then, name: String, bytes: Vec<u
                     {
                         dialog.options.soundfont = key;
                     }
+                    app.session.reclaim_unused_memory_assets();
                 }
                 Err(e) => app.status = e.to_string(),
             }
@@ -1528,5 +1540,42 @@ mod tests {
         assert!(rig.app().status.contains("cannot load a SoundFont"), "{}", rig.app().status);
         assert_eq!(rig.app().session.project.channels[ch].plugin.sample, orig_sample);
         assert!(rig.app().session.sample(&orig_sample).is_some());
+    }
+
+    #[test]
+    fn rejected_browser_import_reclaims_unreferenced_assets_only() {
+        let mut rig = Rig::with(Session::default(), 0.05);
+        let kept_wav = wav_bytes_repeats(32);
+        rig.files().queue(Picked::Contents(vec![("kept.wav".into(), kept_wav.clone())]));
+        rig.h.state_mut().invoke("file.importSample");
+        rig.frames(3);
+        let orig_key = rig.app().session.project.channels[rig.app().session.channel].plugin.sample.clone();
+
+        // Add a synth channel that rejects `channel.sample`.
+        rig.h.state_mut().exec("channel.add", json!({"kind": "pluck", "name": "Synth"}));
+        let ch_pluck = rig.app().session.channel;
+
+        let rejected_wav = wav_bytes_repeats(48);
+        let rejected_key = Session::default().load_sample_bytes("rejected.wav", rejected_wav.clone()).unwrap();
+        let sf2 = sf2_fixture::tiny();
+        let sf_key = Session::default().load_soundfont_bytes("unused.sf2", &sf2).unwrap();
+
+        rig.files().queue(Picked::Contents(vec![("rejected.wav".into(), rejected_wav)]));
+        rig.h.state_mut().pick(FileDialog::ImportAudio, Then::Run("channel.sample", json!({"channel": ch_pluck}), None));
+        rig.frames(3);
+        assert!(!rig.app().status.is_empty(), "expected channel.sample on pluck channel to fail");
+        assert!(rig.app().session.sample(&rejected_key).is_none(), "unreferenced rejected sample must be reclaimed");
+
+        // Stale SoundFont pick with no open MIDI import dialog must also be reclaimed.
+        rig.files().queue(Picked::Contents(vec![("unused.sf2".into(), sf2)]));
+        rig.h.state_mut().pick(FileDialog::ImportAudio, Then::SoundFont(json!({})));
+        rig.frames(3);
+        assert!(rig.app().session.soundfont(&sf_key).is_none(), "unreferenced SoundFont must be reclaimed");
+
+        // Rejected import of an asset already referenced by the project must preserve it.
+        rig.files().queue(Picked::Contents(vec![("kept.wav".into(), kept_wav)]));
+        rig.h.state_mut().pick(FileDialog::ImportAudio, Then::Run("channel.sample", json!({"channel": ch_pluck}), None));
+        rig.frames(3);
+        assert!(rig.app().session.sample(&orig_key).is_some(), "referenced sample must be preserved");
     }
 }

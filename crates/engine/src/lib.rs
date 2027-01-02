@@ -1089,8 +1089,8 @@ impl Session {
     }
 
     /// Reclaims in-memory assets no longer referenced by the project, undo/redo history, active
-    /// scripts, recovery offer, effect clipboard, or MIDI import dialog.
-    pub(crate) fn reclaim_unused_memory_assets(&mut self) {
+    /// scripts, recovery offer, effect clipboard, active audio editor, or MIDI import dialog.
+    pub fn reclaim_unused_memory_assets(&mut self) {
         if self.memory_assets.is_empty() {
             return;
         }
@@ -1122,6 +1122,9 @@ impl Session {
             for path in copied.files() {
                 retained.insert(path.clone());
             }
+        }
+        if let Some(work) = &self.editing.work {
+            retained.insert(work.file.clone());
         }
         if let Some(dialog) = &self.view.midi_import
             && !dialog.options.soundfont.is_empty()
