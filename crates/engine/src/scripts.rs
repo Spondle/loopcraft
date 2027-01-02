@@ -84,6 +84,16 @@ pub struct Entry {
     pub result: std::result::Result<Value, String>,
 }
 
+/// A recorded automation write for a hosted plugin parameter deferred until the outermost script
+/// succeeds; keyed by plugin `uid` so moves within the script keep following the plugin.
+#[derive(Clone, Debug)]
+pub(crate) struct DeferredHostedAuto {
+    pub(crate) uid: u64,
+    pub(crate) id: u32,
+    pub(crate) level: f32,
+    pub(crate) song: f64,
+}
+
 /// What the scripts that ran answered, what was typed into the output's prompt, and the macro
 /// being recorded.
 #[derive(Default)]
@@ -111,7 +121,7 @@ pub struct Console {
     /// restored if the script rolls back.
     pub(crate) pruned_hosted: Vec<(u64, u32, f32, u64)>,
     /// Recorded automation points for hosted parameters deferred until the outermost script succeeds.
-    pub(crate) hosted_auto: Vec<(loopcraft_project::Target, f32, f64)>,
+    pub(crate) hosted_auto: Vec<DeferredHostedAuto>,
 }
 
 impl Console {
@@ -523,7 +533,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
     let hosted_pending = s.scripts.hosted_outbox.len();
     let pruned_pending = s.scripts.pruned_hosted.len();
-    let hosted_auto_pending = s.scripts.hosted_auto.len();
+    let hosted_auto_saved = s.scripts.hosted_auto.clone();
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     let vars = s.scripts.vars.clone();
@@ -556,7 +566,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             s.controllers.program = program;
             s.controllers.outbox.truncate(pending);
             s.scripts.hosted_outbox.truncate(hosted_pending);
-            s.scripts.hosted_auto.truncate(hosted_auto_pending);
+            s.scripts.hosted_auto = hosted_auto_saved;
             s.scripts.vars = vars;
             // Putting back mixer tracks the script renumbered renumbers them again: the meters'
             // peaks gathered meanwhile, and those selected together, are by the script's order.
@@ -581,6 +591,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let result = runner.vars.get("result").cloned();
+    let mut warnings = Vec::new();
     if s.scripts.depth == 0 {
         s.scripts.pruned_hosted.clear();
         if !s.scripts.hosted_outbox.is_empty() {
@@ -597,7 +608,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if !s.scripts.hosted_auto.is_empty() {
             let queued_auto = std::mem::take(&mut s.scripts.hosted_auto);
-            crate::autoedit::flush_hosted_recording(s, queued_auto);
+            warnings = crate::autoedit::flush_hosted_recording(s, queued_auto);
         }
     }
     if typed {
@@ -629,7 +640,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if typed {
         s.scripts.draft.push(text.trim().to_string());
     }
-    Ok(json!({"log": runner.entries, "commands": runner.commands, "stopped": stopped, "result": result}))
+    Ok(crate::with_warnings(json!({"log": runner.entries, "commands": runner.commands, "stopped": stopped, "result": result}), warnings))
 }
 
 // ---- checking one ----

@@ -1147,6 +1147,13 @@ pub(crate) fn follow(s: &mut Session, id: &str, p: &Value, before: &Arc<Project>
                 None => Some(i).filter(|i| *i < project.automation.len()),
             });
         }
+        if s.scripts.running() && !s.scripts.hosted_auto.is_empty() && s.project.automation.len() < before.automation.len() {
+            s.scripts.hosted_auto.retain(|entry| {
+                let before_count = before.automation.iter().filter(|a| before.plugin_param(&a.target) == Some((entry.uid, entry.id))).count();
+                let after_count = s.project.automation.iter().filter(|a| s.project.plugin_param(&a.target) == Some((entry.uid, entry.id))).count();
+                after_count >= before_count
+            });
+        }
     }
     if id != "automation.record"
         && s.record.record_automation
@@ -1178,8 +1185,10 @@ pub(crate) fn follow(s: &mut Session, id: &str, p: &Value, before: &Arc<Project>
         let at_rest = id == "channel.bend" && num(p, "amount").filter(|a| a.is_finite()).unwrap_or(0.0) == 0.0;
         let looped = !levels.is_empty() && song < s.live.automation.at;
         for (target, level, played) in levels {
-            if s.scripts.running() && s.project.plugin_param(&target).is_some() {
-                s.scripts.hosted_auto.push((target, level, song));
+            if s.scripts.running()
+                && let Some((uid, id)) = s.project.plugin_param(&target)
+            {
+                s.scripts.hosted_auto.push(crate::scripts::DeferredHostedAuto { uid, id, level, song });
                 continue;
             }
             // A curve that cannot be written (it is full of points) never takes the move back with it, and a
@@ -1220,18 +1229,35 @@ pub(crate) fn follow(s: &mut Session, id: &str, p: &Value, before: &Arc<Project>
     (flushed.map_or(key, |last| last.or_else(|| Some(format!("automation.record:{pass}")))), failed)
 }
 
-/// Applies recorded automation points for hosted plugin parameters that were deferred until the
-/// outermost script succeeded.
-pub(crate) fn flush_hosted_recording(s: &mut Session, entries: Vec<(Target, f32, f64)>) {
-    for (target, level, song) in entries {
-        if s.project.plugin_param(&target).is_none() {
-            continue;
-        }
-        let kept = s.project.clone();
-        if write(s, &target, level, None, song, (false, false)).is_err() {
-            s.project = kept;
+fn hosted_target(project: &Project, uid: u64, id: u32) -> Option<Target> {
+    if let Some(ch) = project.channels.iter().find(|c| c.plugin.hosted.as_deref().is_some_and(|h| h.uid == uid)) {
+        return Some(Target::ChannelPluginParam { channel: ch.id, id });
+    }
+    for (insert, track) in project.mixer.iter().enumerate() {
+        if let Some(slot) = track.effects.iter().position(|fx| fx.plugin.hosted.as_deref().is_some_and(|h| h.uid == uid)) {
+            return Some(Target::EffectPluginParam { insert, slot, id });
         }
     }
+    None
+}
+
+/// Applies recorded automation points for hosted plugin parameters that were deferred until the
+/// outermost script succeeded, returning any recording failures as warnings.
+pub(crate) fn flush_hosted_recording(s: &mut Session, entries: Vec<crate::scripts::DeferredHostedAuto>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for entry in entries {
+        let Some(target) = hosted_target(&s.project, entry.uid, entry.id) else {
+            continue;
+        };
+        let kept = s.project.clone();
+        if let Err(e) = write(s, &target, entry.level, None, entry.song, (false, false)) {
+            s.project = kept;
+            warnings.push(format!("the move was not recorded: {e}"));
+        }
+    }
+    // Flush runs inside `script.run`; clear `wrote` so the outer `follow` does not push a second undo step.
+    s.live.automation.wrote = false;
+    warnings
 }
 
 /// Another project: the editor and the properties were the old one's, and so was the pass.

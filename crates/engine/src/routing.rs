@@ -1888,9 +1888,42 @@ mod tests {
         assert!(!knobs.project.automation.iter().any(|a| a.target == knobs_target));
         knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
         assert_eq!(knobs.with_renderer(|r| r.hosts().get(9301).unwrap().lock().unwrap().save()), Some(0.2_f32.to_le_bytes().to_vec()));
+        // Clear prior history (saturated by the 512-link test above) to assert exactly one undo step.
+        knobs.undo.clear();
         knobs.execute("script.run", &json!({"text": "controller.input {\"cc\": 74, \"value\": 0.4}"})).unwrap();
+        assert_eq!(knobs.history().0.len(), 1, "deferred hosted recording adds exactly one undo step");
         let recorded = knobs.project.automation.iter().find(|a| a.target == knobs_target).expect("succeeding script flushes hosted automation");
         assert!((recorded.points[0].value - 0.4).abs() < 1e-4, "unexpected recorded value: {:?}", recorded.points);
+
+        // Deferred recording follows a moved effect by plugin uid.
+        knobs.execute("mixer.addEffect", &json!({"insert": 1, "kind": "reverb"})).unwrap();
+        knobs.execute("controller.link", &json!({"target": fx_param3, "cc": 75})).unwrap();
+        knobs
+            .execute("script.run", &json!({"text": "controller.input {\"cc\": 75, \"value\": 0.62}\nmixer.moveEffect {\"insert\": 1, \"slot\": 0, \"to\": 1}"}))
+            .unwrap();
+        let fx_moved_target = Target::EffectPluginParam { insert: 1, slot: 1, id: 3 };
+        let fx_moved = knobs.project.automation.iter().find(|a| a.target == fx_moved_target).expect("deferred recording follows moved effect uid");
+        assert!((fx_moved.points[0].value - 0.62).abs() < 1e-4, "unexpected moved value: {:?}", fx_moved.points);
+        assert!(!knobs.project.automation.iter().any(|a| a.target == Target::EffectPluginParam { insert: 1, slot: 0, id: 3 }));
+
+        // Deferred recording does not recreate a curve deleted later in the same script.
+        let fx_curve_idx = knobs.project.automation.iter().position(|a| a.target == fx_moved_target).unwrap();
+        let remove_script = format!("controller.input {{\"cc\": 75, \"value\": 0.33}}\nautomation.remove {{\"automation\": {fx_curve_idx}}}");
+        knobs.execute("script.run", &json!({"text": remove_script})).unwrap();
+        assert!(!knobs.project.automation.iter().any(|a| a.target == fx_moved_target), "deferred recording must not recreate a removed curve");
+
+        // Deferred recording failures surface as warnings while keeping the live edit intact.
+        let knobs_curve_idx = knobs.project.automation.iter().position(|a| a.target == knobs_target).unwrap();
+        knobs.edit().automation[knobs_curve_idx].points =
+            (0..loopcraft_project::MAX_POINTS as loopcraft_project::Tick).map(|i| loopcraft_project::AutoPoint::at(384 + i, 0.5)).collect();
+        let overflow_out = knobs.execute("script.run", &json!({"text": "controller.input {\"cc\": 74, \"value\": 0.77}"})).unwrap();
+        assert!(
+            overflow_out["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|s| s.contains("the move was not recorded")))),
+            "expected deferred recording failure warning: {overflow_out}"
+        );
+        knobs.with_renderer(|r| r.render(&mut [0.0; 2 * 64]));
+        assert_eq!(knobs.with_renderer(|r| r.hosts().get(9301).unwrap().lock().unwrap().save()), Some(0.77_f32.to_le_bytes().to_vec()));
+
         knobs.execute("transport.stop", &json!({})).unwrap();
         knobs.execute("transport.record", &json!({"on": false})).unwrap();
         knobs.execute("options.recordAutomation", &json!({"on": false})).unwrap();
