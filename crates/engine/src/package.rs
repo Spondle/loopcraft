@@ -714,7 +714,9 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
             sample.clone_from(key);
         }
     }
-    for key in key_map.values() {
+    let keys: Vec<String> = key_map.values().cloned().collect();
+    s.forget_files(&keys);
+    for key in &keys {
         s.mark_memory_asset(key);
     }
 
@@ -739,10 +741,10 @@ fn open_zip_bytes_with_limit(s: &mut Session, name: &str, bytes: &[u8], limit: u
         if audio_refs.contains(&entry) {
             let ext = Path::new(&entry).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
             let markers = loopcraft_audiofile::wav_markers(&data);
+            let raw: Arc<[u8]> = Arc::from(data.as_slice());
             match loopcraft_audiofile::decode(data, ext.as_deref()) {
                 Ok(buf) => {
-                    s.add_marked_sample(&key, buf, markers);
-                    s.mark_memory_asset(&key);
+                    s.add_marked_sample_bytes(&key, buf, markers, raw);
                     entry_loaded = true;
                 }
                 Err(e) => {
@@ -2497,6 +2499,15 @@ mod tests {
         assert!(holder.is_memory_asset(&key_b));
         let warnings: Vec<&str> = out_b["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert!(warnings.iter().any(|w| w.starts_with(&format!("{key_b}:"))), "{warnings:?}");
+
+        // Reopening the same incomplete package must forget any bank entry registered under its omitted key.
+        holder.add_sample(&key_b, tone(220.0));
+        assert!(holder.sample(&key_b).is_some());
+        let out_b2 = holder.open_zip_bytes("b.zip", &zip_b).unwrap();
+        assert!(holder.sample(&key_b).is_none());
+        assert!(holder.is_memory_asset(&key_b));
+        let warnings_b2: Vec<&str> = out_b2["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(warnings_b2.iter().any(|w| w.starts_with(&format!("{key_b}:"))), "{warnings_b2:?}");
     }
 
     #[test]
@@ -2590,5 +2601,40 @@ mod tests {
         let kept = &s.project.channels.last().unwrap().plugin.samples;
         assert_eq!(kept.len(), 16);
         assert!(kept.iter().all(|path| s.sample(path).is_some()));
+    }
+
+    #[test]
+    fn memory_zip_preserves_original_encoded_audio_bytes_on_reexport() {
+        let pcm16 = encode_wav(&tone(220.0), WavFormat::Pcm16);
+        let float32 = encode_wav(&tone(220.0), WavFormat::Float32);
+        assert!(pcm16.len() < float32.len(), "expected PCM16 WAV to be smaller than Float32 WAV");
+
+        let mut project = Project::default();
+        let mut plug = Plugin::new(PluginKind::Sampler);
+        plug.sample = "samples/loop.wav".into();
+        project.channels.push(Channel { plugin: plug, ..Channel::default() });
+        let json = serde_json::to_vec(&project).unwrap();
+        let archive = zip::write(&[(PROJECT_ENTRY, json.as_slice()), ("samples/loop.wav", pcm16.as_slice())]).unwrap();
+
+        let mut s = Session::default();
+        let out = s.open_zip_bytes("pcm.zip", &archive).unwrap();
+        assert!(out["warnings"].as_array().unwrap().is_empty(), "{out}");
+        let key = s.project.channels.last().unwrap().plugin.sample.clone();
+
+        let (exported, info) = s.export_zip_bytes().unwrap();
+        assert_eq!(info["samples"], 1, "{info}");
+        let exported_entries = zip::read(&exported).unwrap();
+        let (_, entry_bytes) = exported_entries.iter().find(|(n, _)| n.starts_with(SAMPLES)).unwrap();
+        assert_eq!(entry_bytes, &pcm16);
+
+        // Replacing the audio clears the original bytes and re-export falls back to Float32 WAV.
+        let replacement = tone(330.0);
+        s.add_sample(&key, replacement.clone());
+        assert!(s.sample_bytes(&key).is_none());
+        let (exported_replaced, info_replaced) = s.export_zip_bytes().unwrap();
+        assert_eq!(info_replaced["samples"], 1, "{info_replaced}");
+        let replaced_entries = zip::read(&exported_replaced).unwrap();
+        let (_, replaced_bytes) = replaced_entries.iter().find(|(n, _)| n.starts_with(SAMPLES)).unwrap();
+        assert_eq!(replaced_bytes, &encode_wav(&replacement, WavFormat::Float32));
     }
 }
